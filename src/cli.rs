@@ -1342,7 +1342,7 @@ fn plan_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
         core.report(Diag::warning("Config generation is experimental", "Generating configuration during import is currently experimental, and the generated configuration format may change in future versions."));
     }
     if let Some(p) = a.get("out").filter(|p| !p.is_empty() && !core.unplanned.load(Ordering::Relaxed)) {
-        if let Err(e) = planfile::save(Path::new(p), &core, &outputs) {
+        if let Err(e) = planfile::save(Path::new(p), &core, &outputs, &crate::modules::Manifest::read(&s.data), &planfile::Backend::recorded(&s.data)) {
             core.report(Diag::error("Failed to write plan file", format!("The plan file could not be written: {e}.")));
             s.show(drain(&core));
             return Ok(1);
@@ -1381,6 +1381,11 @@ impl Persist for Elsewhere<'_> {
     fn save(&self, s: &State, done: i64) -> Result<(), String> {
         self.to.as_ref().unwrap_or(self.from).save(s, done)
     }
+}
+
+/// The selections a lock file makes, without its comments and layout.
+fn locked(text: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(text).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
 }
 
 /// The variables a saved plan is applied with. Most were settled with the
@@ -1460,6 +1465,9 @@ fn apply_cmd(s: &Session, a: &Args, destroy: bool) -> Result<i32, Diags> {
     {
         use crate::cloud::run::Kind;
         let kind = if a.on("refresh-command", false) { Kind::Refresh } else if destroy && !a.on("apply-command", false) { Kind::Destroy } else { Kind::Apply };
+        if let Some(p) = a.pos.first() {
+            planfile::preload(Path::new(p));
+        }
         if let Some(done) = on_server(s, a, &s.config()?, kind, a.pos.first().map(String::as_str))? {
             return Ok(done);
         }
@@ -1534,8 +1542,8 @@ fn apply_cmd(s: &Session, a: &Args, destroy: bool) -> Result<i32, Diags> {
             warn.extend(mode.map(|m| Diag::warning("Can't change plan mode when applying a saved plan", format!("The -{m} flag was supplied to the apply command, but the plan file was not created with the -{m} flag. This flag will be ignored and won't influence the apply operation."))));
             let mut core = Core::new(cfg, Opts { parallelism: now.parallelism, color: s.color, vars: vars.clone(), ..p.opts.clone() }, plugins, state)?;
             lock(&core.diags).extend(std::mem::take(&mut warn));
-            if planfile::digest(&core) != p.config {
-                return Err(Diag::error("Configuration has changed since the plan was made", "A saved plan can be applied only to the same configuration it was created from. Create a new plan from the updated configuration.").into());
+            if locked(&p.locks) != locked(&std::fs::read(crate::registry::LOCK_FILE).unwrap_or_default()) {
+                return Err(Diag::error("Inconsistent dependency lock file", "The given plan file was created with a different set of external dependency selections than the current configuration. A saved plan can be applied only to the same configuration it was created from.\n\nCreate a new plan from the updated configuration.").into());
             }
             p.restore(&mut core).map_err(|e| {
                 let mut d = std::mem::take(&mut *lock(&core.diags));

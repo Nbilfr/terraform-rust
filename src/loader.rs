@@ -128,7 +128,7 @@ impl Loader<'_> {
     /// Reads a file of either syntax, reporting what is wrong with it.
     pub fn read(&mut self, path: &Path) -> Option<Body> {
         let name = display_name(path);
-        let text = match std::fs::read(path).map(String::from_utf8) {
+        let text = match crate::snapshot::read(path).unwrap_or_else(|| std::fs::read(path)).map(String::from_utf8) {
             Ok(Ok(t)) => t,
             Ok(Err(_)) => {
                 self.diags.push(Diag::error("Invalid character encoding", format!("The file {name} is not valid UTF-8.")));

@@ -173,6 +173,8 @@ pub struct Core {
     pub drift: Mutex<Vec<Drift>>,
     pub invocations: Mutex<Vec<crate::actions::Invocation>>,
     pub moves: BTreeMap<Addr, Addr>,
+    /// The changes came from a saved plan rather than from planning now.
+    pub from_plan: bool,
     /// Set when planning stopped before there was anything to show.
     pub unplanned: std::sync::atomic::AtomicBool,
     /// Input variables stand for any value of their type.
@@ -291,7 +293,7 @@ impl Core {
         }
         Ok(Core {
             cfg, graph, opts, plugins, prior: state.clone(), state: Mutex::new(state), changes: Mutex::default(), drift: Mutex::default(), invocations: Mutex::default(),
-            moves: BTreeMap::new(), blocked: BTreeMap::new(), unplanned: Default::default(), any_input: Default::default(), diags: Mutex::default(), values: Mutex::default(), quiet: false, external: Default::default(), partial: false, put_off: HashMap::new(), waiting: false, held: Mutex::default(), forget: false, listener: None, mocks: Default::default(), checks: Mutex::default(), lists: Mutex::default(), ephemerals: Mutex::default(), open: Mutex::default(), functions: Mutex::default(), phase: AtomicU8::new(Phase::Plan as u8),
+            moves: BTreeMap::new(), blocked: BTreeMap::new(), from_plan: false, unplanned: Default::default(), any_input: Default::default(), diags: Mutex::default(), values: Mutex::default(), quiet: false, external: Default::default(), partial: false, put_off: HashMap::new(), waiting: false, held: Mutex::default(), forget: false, listener: None, mocks: Default::default(), checks: Mutex::default(), lists: Mutex::default(), ephemerals: Mutex::default(), open: Mutex::default(), functions: Mutex::default(), phase: AtomicU8::new(Phase::Plan as u8),
             memo: Mutex::default(), expansions: Mutex::default(), broken: Mutex::default(), providers: Mutex::default(), idle: Mutex::default(), need, running: Mutex::default(), out: Mutex::new(()),
         })
     }
@@ -973,7 +975,12 @@ impl Core {
         if r.enabled.is_some() && insts.is_none_or(|i| !i.contains_key(&Key::None)) {
             return Value::null(Type::Dyn);
         }
-        let Some(insts) = insts else { return Value::unknown(Type::Dyn) };
+        // Applying a saved plan, a resource with no instances and none to come
+        // is known to be empty.
+        let none = BTreeMap::new();
+        let empty = insts.is_none() && self.from_plan && self.phase() == Phase::Apply && (r.count.is_some() || r.for_each.is_some())
+            && !lock(&self.changes).values().any(|c| c.addr.res == *k && c.addr.module == *path);
+        let Some(insts) = insts.or(empty.then_some(&none)) else { return Value::unknown(Type::Dyn) };
         // Nothing can be said of a set of instances that is still open.
         if insts.contains_key(&Key::Str(crate::state::UNKNOWN_KEY.into())) {
             return Value::unknown(Type::Dyn);

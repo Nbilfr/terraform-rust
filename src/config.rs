@@ -407,16 +407,29 @@ pub fn has_config(dir: &Path) -> bool {
     files(dir).is_ok_and(|(f, o)| !f.is_empty() || !o.is_empty())
 }
 
+/// The configuration files of a directory, the overriding ones last.
+pub fn module_files(dir: &Path) -> Vec<PathBuf> {
+    files(dir).map_or_else(|_| Vec::new(), |(main, over)| main.into_iter().chain(over).collect())
+}
+
 fn files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Diags> {
-    let rd = std::fs::read_dir(dir).map_err(|_| Diag::error("Failed to read module directory", format!("Module directory {} does not exist or cannot be read.", dir.display())))?;
+    let found = match crate::snapshot::list(dir) {
+        Some(files) => files,
+        None => std::fs::read_dir(dir)
+            .map_err(|_| Diag::error("Failed to read module directory", format!("Module directory {} does not exist or cannot be read.", dir.display())))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect(),
+    };
     let (mut main, mut over) = (Vec::new(), Vec::new());
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    for path in found {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(base) = name.strip_suffix(".tf.json").or(name.strip_suffix(".tf")) else { continue };
-        if name.starts_with('.') || name.starts_with('#') || !e.path().is_file() {
+        if name.starts_with('.') || name.starts_with('#') {
             continue;
         }
-        if base == "override" || base.ends_with("_override") { &mut over } else { &mut main }.push(e.path());
+        if base == "override" || base.ends_with("_override") { &mut over } else { &mut main }.push(path);
     }
     main.sort();
     over.sort();

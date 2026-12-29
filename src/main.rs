@@ -81,6 +81,7 @@ mod rpcapi;
 mod stack;
 mod schema;
 mod session;
+mod snapshot;
 mod state;
 #[cfg(feature = "experiments")]
 mod statestore;

@@ -413,6 +413,28 @@ impl<'a> Unpack<'a> {
         Ok(Value::unknown(ty.clone()).refine(|x| *x = r))
     }
 
+    fn implied(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > 256 {
+            return Err("value is nested too deeply".into());
+        }
+        Ok(match self.tok()? {
+            Tok::Nil => Value::null(Type::Dyn),
+            Tok::Ext(..) => Value::unknown(Type::Dyn),
+            Tok::Bool(b) => Value::bool(b),
+            Tok::Num(n) => Value::num(n),
+            Tok::Str(s) => Value::str(Self::text(s)?),
+            Tok::Arr(n) => Value::tuple((0..n).map(|_| self.implied(depth + 1)).collect::<Result<_, _>>()?),
+            Tok::Map(n) => {
+                let mut m: BTreeMap<Str, Value> = BTreeMap::new();
+                for _ in 0..n {
+                    let Tok::Str(k) = self.tok()? else { return Err("map key must be a string".into()) };
+                    m.insert(Self::text(k)?.into(), self.implied(depth + 1)?);
+                }
+                Value::object(m)
+            }
+        })
+    }
+
     fn value(&mut self, ty: &Type, depth: usize) -> Result<Value, String> {
         if depth > 256 {
             return Err("value is nested too deeply".into());
@@ -476,6 +498,13 @@ impl<'a> Unpack<'a> {
 pub fn unpack(b: &[u8], ty: &Type) -> Result<Value, String> {
     let mut u = Unpack(b);
     let v = u.value(ty, 0)?;
+    if u.0.is_empty() { Ok(v) } else { Err("extra bytes after msgpack value".into()) }
+}
+
+/// Decodes msgpack that no type is known for, taking the one it implies.
+pub fn unpack_implied(b: &[u8]) -> Result<Value, String> {
+    let mut u = Unpack(b);
+    let v = u.implied(0)?;
     if u.0.is_empty() { Ok(v) } else { Err("extra bytes after msgpack value".into()) }
 }
 

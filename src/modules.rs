@@ -98,6 +98,11 @@ fn slash(p: &Path) -> String {
 impl Manifest {
     pub fn read(data: &Path) -> Manifest {
         let dir = data.join("modules");
+        // A saved plan carries the record of its own modules.
+        if let Some(snap) = crate::snapshot::active() {
+            let entries = snap.into_iter().map(|(k, m)| (k, Entry { source: m.source, version: m.version, dir: m.dir.into() })).collect();
+            return Manifest { dir, entries };
+        }
         let text = std::fs::read_to_string(dir.join("modules.json")).unwrap_or_default();
         let mut entries = BTreeMap::new();
         if let Ok(j) = Json::parse(&text) {
@@ -107,6 +112,11 @@ impl Manifest {
             }
         }
         Manifest { dir, entries }
+    }
+
+    /// The source and version a module path was installed from.
+    pub fn entry(&self, key: &str) -> Option<(&str, Option<&str>)> {
+        self.entries.get(key).map(|e| (e.source.as_str(), e.version.as_deref()))
     }
 
     /// The version recorded for an installed registry module.
@@ -146,7 +156,7 @@ impl ModuleSource for Manifest {
             locate(source).map_err(|e| misplaced(source, e).at(at))?;
         }
         match self.entries.get(&key(path)) {
-            Some(e) if e.source == normalize(source) && e.dir.is_dir() => Ok(e.dir.clone()),
+            Some(e) if e.source == normalize(source) && (crate::snapshot::active().is_some() || e.dir.is_dir()) => Ok(e.dir.clone()),
             Some(e) if e.source != normalize(source) => Err(Diag::error("Module source has changed", "The source address was changed since this module was installed. Run \"terraform init\" to install all modules required by this configuration.").at(at)),
             _ => Err(Diag::error("Module not installed", MISSING).at(at)),
         }

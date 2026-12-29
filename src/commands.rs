@@ -399,6 +399,9 @@ fn show(s: &Session, a: &Args) -> Result<i32, Diags> {
         return Err(crate::session::usage(Diag::error("Too many command line arguments", "Expected at most one positional argument.")));
     }
     let json = a.on("json", false);
+    if let Some(p) = a.pos.first() {
+        crate::planfile::preload(Path::new(p));
+    }
     let cfg = any_config(s)?;
     let mut state = None;
     if let Some(p) = a.pos.first() {
@@ -1345,6 +1348,9 @@ fn graph(s: &Session, a: &Args) -> Result<i32, Diags> {
     }
     if !a.pos.is_empty() {
         return Err(Diag::error("Too many command line arguments", "Expected no positional arguments. Did you mean to use -chdir?").into());
+    }
+    if let Some(p) = a.get("plan").filter(|p| !p.is_empty()) {
+        crate::planfile::preload(Path::new(p));
     }
     let cfg = s.config()?;
     let (vars, _) = s.vars(&cfg, a)?;
