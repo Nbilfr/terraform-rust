@@ -1077,6 +1077,9 @@ impl Access {
     }
 }
 
+/// Set when a lock could not be released, which fails the command.
+pub static UNRELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Held {
     fn flush(&mut self) -> Result<(), String> {
         let Held::Remote { backend: Backend::Remote(r), ws, base, lock, last, pending } = self else { return Ok(()) };
@@ -1087,6 +1090,9 @@ impl Held {
         s.lineage = if base.lineage.is_empty() { crate::funcs::uuid4()? } else { base.lineage.clone() };
         s.serial = base.serial + 1;
         if let Err(e) = r.put(ws, crate::state::encode(&s)?.as_bytes(), lock.as_deref()) {
+            if r.keeps_lock_on_failure() {
+                lock.take();
+            }
             // Never lose track of real infrastructure over a network error.
             let p = Path::new("errored.tfstate");
             let kept = crate::state::encode(&s).and_then(|t| registry::write_atomic(p, t.as_bytes()).map_err(|e| e.to_string()));
@@ -1101,7 +1107,9 @@ impl Held {
         if let Held::Remote { backend: Backend::Remote(r), ws, lock, .. } = self {
             if let Some(l) = lock.take() {
                 if let Err(e) = r.unlock(ws, &l) {
-                    eprintln!("Error releasing the state lock: {e}\n\nThe lock may have to be released with \"terraform force-unlock\".");
+                    UNRELEASED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let detail = format!("Error message: {e}\n\nTerraform acquires a lock when accessing your state to prevent others\nrunning Terraform to potentially modify the state at the same time. An\nerror occurred while releasing this lock. This could mean that the lock\ndid or did not release properly. If the lock didn't release properly,\nTerraform may not be able to run future commands since it'll appear as if\nthe lock is held.\n\nIn this scenario, please call the \"force-unlock\" command to unlock the\nstate manually. This is a very dangerous operation since if it is done\nerroneously it could result in two people modifying state at the same time.\nOnly call this command if you're certain that the unlock above failed and\nthat no one else is holding a lock.");
+                    eprint!("{}", crate::diag::render(&crate::diag::Diag::error("Error releasing the state lock", detail), false, 78));
                 }
             }
         }

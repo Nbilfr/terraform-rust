@@ -111,5 +111,7 @@ pub fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 }
 
 fn main() {
-    std::process::exit(cli::main());
+    let code = cli::main();
+    let stuck = session::UNRELEASED.load(std::sync::atomic::Ordering::Relaxed);
+    std::process::exit(if code == 0 && stuck { 1 } else { code });
 }

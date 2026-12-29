@@ -602,6 +602,7 @@ impl<'a> Ev<'a> {
                     return Some(skipped());
                 }
             };
+            crate::moves::prepare(&mut core);
             if let Err(why) = self.restore(&mut core, plan) {
                 self.report(Diag::error("Inconsistent component instance plan", format!("The plan for {id} is inconsistent with its prior state: {why}.")));
                 status(ERRORED);

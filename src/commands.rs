@@ -535,7 +535,7 @@ fn picked(st: &State, pos: &[String], allow_missing: bool) -> Result<Vec<Addr>, 
         match target(t) {
             Ok(want) => {
                 let n = out.len();
-                out.extend(every.iter().filter(|x| want.covers(x)).cloned());
+                out.extend(every.iter().filter(|x| want.selects(x, false)).cloned());
                 if out.len() == n && !allow_missing {
                     bad.extend(lookup(st, std::slice::from_ref(t)).err().unwrap_or_default());
                 }
@@ -562,8 +562,8 @@ fn lookup(st: &State, pos: &[String]) -> Result<std::collections::BTreeSet<Addr>
             }
         };
         let n = hits.len();
-        hits.extend(st.resources.keys().filter(|x| want.covers(x)).cloned());
-        if hits.len() == n && !st.resources.keys().any(|x| want.covers(x)) {
+        hits.extend(st.resources.keys().filter(|x| want.selects(x, false)).cloned());
+        if hits.len() == n && !st.resources.keys().any(|x| want.selects(x, false)) {
             let (what, more) = match &want.res {
                 None => ("module", format!("The current state contains no module at {t}. If you've just added this module to the configuration, you must run \"terraform apply\" first to create the module's entry in the state.")),
                 Some((_, Some(_))) => ("resource instance", format!("The current state contains no resource instance {t}. If you've just added its resource to the configuration or have changed the count or for_each arguments, you must run \"terraform apply\" first to update the resource's entry in the state.")),
@@ -744,7 +744,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
                 None => None,
             };
             let mut dest = other.as_ref().map(|o| o.state());
-            let hits: Vec<Addr> = st.resources.keys().filter(|x| f.covers(x)).cloned().collect();
+            let hits: Vec<Addr> = st.resources.keys().filter(|x| f.selects(x, true)).cloned().collect();
             if hits.is_empty() {
                 return Err(Diag::error("Invalid source address", format!("Cannot move {from}: does not match anything in the current state.")).into());
             }
@@ -1576,6 +1576,12 @@ fn import(s: &Session, a: &Args) -> Result<i32, Diags> {
         let p = core.provider(&pr)?;
         let sc = core.schema(&p, &addr.res, None)?;
         let name = addr.to_string();
+        let res = &core.cfg.modules[m].resources[&addr.res];
+        let declared = core.instances(m)?.iter().any(|(path, _)| *path == addr.module) && core.expand_res(res, &core.scope(m, &addr.module, &Rep::default()))?.iter().any(|(key, _)| *key == addr.key);
+        if !declared {
+            core.report(Diag::error("Configuration for import target does not exist", format!("The configuration for the given import {addr} does not exist. All target instances must have an associated configuration to be imported.")));
+            return Err(());
+        }
         core.event(&name, &format!("Importing from ID {}...", go_quote(id)), &None);
         let got = p.import(&addr.res.ty, &sc, &crate::imports::By::Id(id.clone())).map_err(|d| { core.report_provider(d, &name, None); })?;
         core.event(&name, "Import prepared!", &None);

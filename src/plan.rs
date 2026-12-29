@@ -251,7 +251,7 @@ impl Walk for Planner<'_> {
         let (m, k) = &self.core.graph.res[i];
         let r = &self.core.cfg.modules[*m].resources[k];
         let mut out = Vec::new();
-        let mut wanted = match self.included[i] && !self.core.opts.destroy && !k.data {
+        let mut wanted = match self.included[i] && !self.core.opts.destroy && !self.core.opts.refresh_only && !k.data {
             true => crate::imports::resolve(self.core, *m, k)?,
             false => BTreeMap::new(),
         };
@@ -359,7 +359,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Reads the latest version of an object. `None` means it is gone.
-    fn refresh(&self, name: &str, prov: &Provider, s: &Arc<Block>, a: &Addr, o: &mut Obj) -> Result<Option<Value>, ()> {
+    fn refresh(&self, name: &str, prov: &Provider, s: &Arc<Block>, a: &Addr, o: &mut Obj, current: bool) -> Result<Option<Value>, ()> {
         let core = self.core;
         let old = load(core, prov, s, name, a, o)?;
         if !core.opts.refresh || (core.opts.minimal && core.cfg_of(a).is_none()) {
@@ -382,7 +382,7 @@ impl<'a> Planner<'a> {
         }
         let new_id = r.identity.or_else(|| id.clone());
         o.identity = prov.keep_id(&a.res.ty, new_id.as_ref());
-        if !v.raw_eq(&old.unmark_deep()) {
+        if current && !v.raw_eq(&old.unmark_deep()) {
             lock(&core.drift).push(Drift { addr: a.clone(), before: old.clone(), after: v.clone(), ids: (id, new_id.filter(|_| !v.is_null())), schema: s.clone() });
         }
         if v.is_null() {
@@ -428,7 +428,7 @@ impl<'a> Planner<'a> {
             crate::actions::unplan(core, a);
         }
         if let Some(o) = &mut obj {
-            prior = self.refresh(&c.name, &c.prov, &c.schema, a, o)?;
+            prior = self.refresh(&c.name, &c.prov, &c.schema, a, o, true)?;
             if let (Some(By::Identity(v)), Ok(Some(id))) = (&mut import, c.identity(o)) {
                 *v = id;
             }
@@ -460,6 +460,12 @@ impl<'a> Planner<'a> {
             crate::policy::record(a, &provider, crate::policy::Operation::NoOp, prior.as_ref(), prior.as_ref());
         }
         if core.opts.refresh_only || core.opts.destroy {
+            // Conditions are still looked at when only refreshing, as warnings.
+            if let Some(v) = prior.as_ref().filter(|_| !core.opts.destroy) {
+                c.conditions(None, false);
+                core.set_value(a, v.clone());
+                c.conditions(Some(v), false);
+            }
             core.set_value(a, prior.unwrap_or_else(|| Value::unknown(c.schema.ty())));
             return Ok(());
         }
@@ -646,7 +652,7 @@ impl<'a> Planner<'a> {
             }).collect();
             let changes = lock(&core.changes);
             let hit = changes.values().filter(|x| x.addr.module == c.addr.module && x.addr.res == res && want.as_ref().is_none_or(|k| *k == x.addr.key));
-            let mut hit = hit.filter(|x| x.action != Action::NoOp);
+            let mut hit = hit.filter(|x| x.action == Action::Update || x.action.is_replace());
             hit.any(|x| path.is_empty() || match (get_path(&x.before, &path), get_path(&x.after, &path)) {
                 (Some(b), Some(a)) => !a.is_known() || !b.raw_eq(&a),
                 (None, None) => false,
@@ -658,10 +664,39 @@ impl<'a> Planner<'a> {
     fn deposed(&self, a: &Addr, c: &Ctx, provider: &str) {
         let Some(inst) = lock(&self.core.state).resources.get(a).cloned() else { return };
         for (k, o) in inst.deposed {
-            if let Ok(v) = load(self.core, &c.prov, &c.schema, &c.name, a, &o) {
-                self.delete(a, if c.res.forget || self.core.forget { Action::Forget } else { Action::Delete }, Some(k), v, o, &c.schema, provider, Reason::None);
-            }
+            let forget = c.res.forget || self.core.forget;
+            let _ = self.old_object(a, &c.prov, &c.schema, k, o, forget, provider);
         }
+    }
+
+    /// An object set aside by an earlier replacement: looked up like any other,
+    /// and then destroyed unless only refreshing.
+    #[allow(clippy::too_many_arguments)]
+    fn old_object(&self, a: &Addr, prov: &Arc<Provider>, s: &Arc<Block>, key: String, mut o: Obj, forget: bool, provider: &str) -> Result<(), ()> {
+        let core = self.core;
+        let name = a.to_string();
+        let v = match forget {
+            true => Some(load(core, prov, s, &name, a, &o)?),
+            false => self.refresh(&name, prov, s, a, &mut o, false)?,
+        };
+        let Some(v) = v else {
+            let mut st = lock(&core.state);
+            if let Some(i) = st.resources.get_mut(a) {
+                i.deposed.remove(&key);
+                if i.current.is_none() && i.deposed.is_empty() {
+                    st.remove(a);
+                }
+            }
+            return Ok(());
+        };
+        let keep = Obj { identity: o.identity.clone(), ..store(&v, s, o.private.clone(), o.deps.clone(), o.cbd) };
+        if let Some(x) = lock(&core.state).resources.get_mut(a).and_then(|i| i.deposed.get_mut(&key)) {
+            *x = keep.clone();
+        }
+        if !core.opts.refresh_only {
+            self.delete(a, if forget { Action::Forget } else { Action::Delete }, Some(key), v, keep, s, provider, Reason::None);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,7 +739,7 @@ impl<'a> Planner<'a> {
     fn data(&self, i: usize, c: &Ctx) -> Result<(), ()> {
         let core = self.core;
         let config = c.config()?;
-        if !c.conditions(None, true) {
+        if !c.conditions(None, !core.opts.refresh_only) {
             return Err(());
         }
         let pending = {
@@ -752,11 +787,18 @@ impl<'a> Planner<'a> {
             core.report(Diag::error("Invalid provider in state", format!("The provider address recorded for {name} is not valid.")));
             return Err(());
         };
+        // Another configuration of the provider must not stand in for one
+        // that has been taken out: it may point somewhere else entirely.
+        if pr.lost_alias(&core.cfg, &inst.provider) {
+            let name = format!("{name} (orphan)");
+            core.report(Diag::error("Provider configuration not present", format!("To work with {name} its original provider configuration at {} is required, but it has been removed. This occurs when a provider configuration is removed while objects created by that provider still exist in the state. Re-add the provider configuration to destroy {name}, after which you can remove the provider configuration again.", inst.provider)));
+            return Err(());
+        }
         let prov = core.provider_for(&pr, crate::mock::Kind::Resource, a)?;
         let s = core.schema(&prov, &a.res, None)?;
         let reason = self.orphan_reason(a);
         if let Some(mut o) = inst.current.clone() {
-            let now = if forget { Some(load(core, &prov, &s, &name, a, &o)?) } else { self.refresh(&name, &prov, &s, a, &mut o)? };
+            let now = if forget { Some(load(core, &prov, &s, &name, a, &o)?) } else { self.refresh(&name, &prov, &s, a, &mut o, true)? };
             match now {
                 Some(v) => {
                     let keep = Obj { tainted: o.tainted, identity: o.identity.clone(), ..store(&v, &s, o.private.clone(), o.deps.clone(), o.cbd) };
@@ -764,6 +806,14 @@ impl<'a> Planner<'a> {
                         i.current = Some(keep.clone());
                     }
                     if !core.opts.refresh_only && !core.opts.destroy {
+                        // Taking one instance away is destroying it too.
+                        let m = core.module_of(&a.module);
+                        if let Some((m, r)) = m.and_then(|m| Some((m, core.cfg.modules[m].resources.get(&a.res)?))) {
+                            if !(forget || core.forget) && self.protected(r, a, m) {
+                                self.prevented(&name, r);
+                                return Err(());
+                            }
+                        }
                         self.delete(a, if forget || core.forget { Action::Forget } else { Action::Delete }, None, v, keep, &s, &inst.provider, reason);
                     }
                 }
@@ -779,8 +829,7 @@ impl<'a> Planner<'a> {
             }
         }
         for (k, o) in &inst.deposed {
-            let v = load(core, &prov, &s, &name, a, o)?;
-            self.delete(a, if forget || core.forget { Action::Forget } else { Action::Delete }, Some(k.clone()), v, o.clone(), &s, &inst.provider, Reason::None);
+            self.old_object(a, &prov, &s, k.clone(), o.clone(), forget || core.forget, &inst.provider)?;
         }
         Ok(())
     }
@@ -895,7 +944,7 @@ pub fn read_data(c: &Ctx, i: usize, config: &Value) -> Result<(), ()> {
     let mut obj = store(&v, &c.schema, Vec::new(), Vec::new(), false);
     obj.deps = dep_names(core, i);
     lock(&core.state).resources.insert(c.addr.clone(), Inst { provider, current: Some(obj), deposed: BTreeMap::new() });
-    if !c.conditions(Some(&v), true) {
+    if !c.conditions(Some(&v), !core.opts.refresh_only) {
         return Err(());
     }
     core.set_value(&c.addr, v);

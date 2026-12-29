@@ -29,6 +29,11 @@ pub trait Remote: Send + Sync {
     /// it, or `None` where locking is not configured.
     fn lock(&self, ws: &str, info: &LockInfo) -> Res<Option<String>>;
     fn unlock(&self, ws: &str, token: &str) -> Res<()>;
+    /// Whether a failed upload leaves the workspace locked, so that nothing
+    /// else runs against the state that is now out of date.
+    fn keeps_lock_on_failure(&self) -> bool {
+        false
+    }
     /// Every workspace, or `None` where only the default one can exist.
     fn list(&self) -> Res<Option<Vec<String>>> {
         Ok(None)

@@ -246,6 +246,13 @@ impl Target {
         }
     }
 
+    /// What a `state` command takes the address to mean. Naming a module stands
+    /// for all its instances, but a module on the way to a resource, or one
+    /// being moved, is only the instance written.
+    pub fn selects(&self, a: &Addr, moving: bool) -> bool {
+        self.covers(a) && (!(moving || self.res.is_some()) || self.module.iter().zip(&a.module).all(|(x, y)| x.1 == y.1))
+    }
+
     /// Exactly one resource instance.
     pub fn instance(&self) -> Option<Addr> {
         let (r, k) = self.res.clone()?;

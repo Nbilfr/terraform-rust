@@ -8,7 +8,7 @@ use crate::eval;
 use crate::graph::{order, walk, ProvRef, Walk};
 use crate::plan::{creates_first, dep_names, read_data, store, Ctx, Part};
 use crate::render::{Action, PStep, Path as VPath};
-use crate::state::{Addr, Key};
+use crate::state::{marked_paths, Addr, Key};
 use crate::ui::{self, Hook};
 use crate::value::{go_quote, Type, Value, EPHEMERAL, SENSITIVE};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -249,16 +249,23 @@ impl Walk for Applier<'_> {
         let todo: HashSet<(&_, &Key)> = self.changes.values()
             .filter(|c| c.addr.res == *k && (c.import.is_some() || !matches!(c.action, Action::NoOp | Action::Delete | Action::Forget)))
             .map(|c| (&c.addr.module, &c.addr.key)).collect();
-        if todo.is_empty() {
+        // Objects that stay as they are still have their conditions checked: what
+        // they refer to may only now be there.
+        let judged = !core.opts.destroy && !core.opts.refresh_only && (!r.pre.is_empty() || !r.post.is_empty());
+        if todo.is_empty() && !judged {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
         for (path, _) in core.instances(*m)?.iter() {
-            if !todo.iter().any(|(p, _)| *p == path) {
+            if !judged && !todo.iter().any(|(p, _)| *p == path) {
                 continue;
             }
             for (key, rep) in core.expand_res(r, &core.scope(*m, path, &Rep::default()))? {
-                if todo.contains(&(path, &key)) {
+                let still = || {
+                    let a = Addr { module: path.clone(), res: k.clone(), key: key.clone() };
+                    self.changes.get(&(a.clone(), None)).is_none_or(|c| c.action == Action::NoOp) && lock(&core.state).resources.get(&a).is_some_and(|i| i.current.is_some())
+                };
+                if todo.contains(&(path, &key)) || (judged && still()) {
                     out.push(Some(Part { path: path.clone(), key, rep }));
                 }
             }
@@ -308,7 +315,18 @@ impl Applier<'_> {
     fn create(&self, i: usize, part: &Part) -> Result<(), ()> {
         let core = self.core;
         let addr = Addr { module: part.path.clone(), res: core.graph.res[i].1.clone(), key: part.key.clone() };
-        let ch = &self.changes[&(addr.clone(), None)];
+        let ch = match self.changes.get(&(addr.clone(), None)) {
+            Some(ch) if ch.action != Action::NoOp || ch.import.is_some() => ch,
+            _ => {
+                if let Some(ch) = self.changes.get(&(addr.clone(), None)) {
+                    core.set_value(&addr, ch.after.clone());
+                }
+                let c = Ctx::new(core, i, part)?;
+                let now = lock(&core.values).get(&(addr.module.clone(), addr.res.clone())).and_then(|v| v.get(&addr.key)).cloned();
+                let good = c.conditions(None, true) && now.is_none_or(|v| c.conditions(Some(&v), true));
+                return if good { Ok(()) } else { Err(()) };
+            }
+        };
         if let Some(by) = &ch.import {
             core.event(&addr.to_string(), &format!("Importing... [{by}]"), &None);
             core.event(&addr.to_string(), &format!("Import complete [{by}]"), &None);
@@ -363,6 +381,8 @@ impl Applier<'_> {
         let (what, act, after) = if updating { ("Modifying...", Action::Update, "Modifications complete") } else { ("Creating...", Action::Create, "Creation complete") };
         let id = if updating { id_or_name(&ch.before) } else { None };
         core.event(&c.name, what, &id);
+        // A change of nothing but what is sensitive is only written down.
+        let relabelled = updating && ch.before.unmark_deep().raw_eq(&ch.after.unmark_deep()) && format!("{:?}", marked_paths(&ch.before)) != format!("{:?}", marked_paths(&ch.after));
         core.tell(&c.addr, None, &ch.provider, Hook::Start(act, &id));
         // An object set aside is the current one again if none takes its place.
         let undo = || {
@@ -383,6 +403,9 @@ impl Applier<'_> {
         let none = Value::null(s.ty());
         let before = prior.map_or(none, |p| p.unmark_deep());
         let (r, took) = core.track(&c.addr, &c.name, act, id, || {
+            if relabelled {
+                return crate::provider::Planned { state: Some(before.clone()), private: old_private.clone(), identity: ch.ids.0.clone(), ..Default::default() };
+            }
             c.prov.apply(&c.addr.res.ty, s, &before, &p.after.unmark_deep(), &config.unmark_deep(), &p.private, &c.meta(), p.identity.as_ref())
         });
         self.done.fetch_add(1, Ordering::SeqCst);
@@ -513,7 +536,7 @@ impl Applier<'_> {
         core.event(&name, "Destroying...", &id);
         core.tell(a, key.as_deref(), &ch.provider, Hook::Start(Action::Delete, &id));
         let tainted = old.as_ref().is_some_and(|o| o.tainted);
-        if let Some((m, r)) = res.filter(|(_, r)| !tainted && r.provisioners.iter().any(|p| p.on_destroy)) {
+        if let Some((m, r)) = res.filter(|(_, r)| !tainted && r.provisioners.iter().any(|p| p.on_destroy) && key.is_none()) {
             let rep = Rep::of(&a.key);
             let Some(pref) = ProvRef::from_state(&core.cfg, &ch.provider) else { return Err(()) };
             let c = Ctx { core, addr: a.clone(), name: name.clone(), res: r, prov: prov.clone(), schema: ch.schema.clone(), m, rep: &rep, pref };

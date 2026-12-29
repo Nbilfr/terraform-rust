@@ -1530,7 +1530,12 @@ fn apply_cmd(s: &Session, a: &Args, destroy: bool) -> Result<i32, Diags> {
             if p.opts.workspace != ws {
                 return Err(Diag::error("Saved plan is for another workspace", format!("The plan was created in workspace {}, but the current one is {}.", go_quote(&p.opts.workspace), go_quote(&ws))).into());
             }
-            if p.prior.serial != state.serial || p.prior.lineage != state.lineage {
+            // The state the plan was built on; what came before it may be blank.
+            let first = p.state.lineage.is_empty() && p.state.serial == 0;
+            if !first && p.state.lineage != state.lineage {
+                return Err(Diag::error("Saved plan does not match the given state", "The given plan file can not be applied because it was created from a different state lineage.").into());
+            }
+            if p.state.serial != state.serial {
                 return Err(Diag::error("Saved plan is stale", "The given plan file can no longer be applied because the state was changed by another operation after the plan was created.").into());
             }
             let plugins = s.plugins(&cfg, &state)?;

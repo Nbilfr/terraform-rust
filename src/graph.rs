@@ -96,6 +96,15 @@ impl ProvRef {
             .unwrap_or((0, (addr.name.as_str().into(), None)));
         Some(ProvRef { module, key, addr, inst })
     }
+
+    /// Whether the state names an aliased configuration its module no longer has.
+    pub fn lost_alias(&self, cfg: &Config, recorded: &str) -> bool {
+        let Some(at) = recorded.find("provider[\"") else { return false };
+        let Some((_, rest)) = recorded[at + 10..].split_once("\"]") else { return false };
+        let Some(alias) = rest.strip_prefix('.').map(|a| a.split('[').next().unwrap_or(a)) else { return false };
+        let path = recorded[..at].trim_end_matches('.');
+        !cfg.modules.iter().filter(|m| m.path_str() == path).any(|m| m.providers.keys().any(|(l, a)| a.as_deref() == Some(alias) && m.provider_addr(l) == self.addr))
+    }
 }
 
 #[derive(Default, Debug)]

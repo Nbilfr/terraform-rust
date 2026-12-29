@@ -737,7 +737,7 @@ impl Core {
             }
             let rep = Rep::default();
             let s = self.scope(m, path, &rep);
-            if !self.check(&o.preconditions, "Module output value precondition", None, &s, true, (m, path, Checked::Output(name.clone()))) {
+            if !self.check(&o.preconditions, "Module output value precondition", None, &s, !self.opts.refresh_only, (m, path, Checked::Output(name.clone()))) {
                 return Err(());
             }
             // `TF_WARN_OUTPUT_ERRORS` carries on past an output that cannot be

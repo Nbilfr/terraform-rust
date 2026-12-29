@@ -706,6 +706,8 @@ impl<'a> Ev<'a> {
         let mut core = self.core(config, inputs, external, state, mode)?;
         core.forget = forget;
         core.waiting = put_off;
+        // Objects the module says have moved are moved before anything else.
+        crate::moves::prepare(&mut core);
         let changed = interruptible(&core, || {
             let changed = crate::plan::run(&core);
             crate::plan::checks(&core);
@@ -943,6 +945,10 @@ impl<'a> Ev<'a> {
         let mut seen = BTreeSet::new();
         for (c, r) in changes.iter().zip(&reasons) {
             seen.insert((c.addr.clone(), c.deposed.clone()));
+            // What has moved is recorded under its new address only.
+            if let Some(prev) = &c.prev {
+                seen.insert((prev.clone(), c.deposed.clone()));
+            }
             let prior = objects(&after).find(|o| o.0 == c.addr && o.1 == c.deposed);
             let (raw, shown) = self.change_record(id, c, prior.map(|o| (o.2, o.3)));
             match r {

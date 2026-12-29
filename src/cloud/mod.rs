@@ -416,6 +416,10 @@ pub static JSON_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 pub static JSON_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Remote for Cloud {
+    fn keeps_lock_on_failure(&self) -> bool {
+        true
+    }
+
     fn get(&self, ws: &str) -> Result<Option<Vec<u8>>, String> {
         let id = self.workspace_id(ws)?;
         let api = &self.conn()?.api;

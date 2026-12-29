@@ -291,7 +291,7 @@ impl Remote for Oci {
     }
 
     fn lock(&self, ws: &str, info: &LockInfo) -> Res<Option<String>> {
-        let f = format!("{}.tflock", self.path(ws));
+        let f = format!("{}.lock", self.path(ws));
         let r = self.call("PUT", &format!("o/{}", escape(&f, false)), &[("If-None-Match", "*")], Some(info.text(&self.path(ws)).as_bytes()))?;
         if r.ok() {
             return Ok(Some(info.id.clone()));
@@ -305,7 +305,7 @@ impl Remote for Oci {
     }
 
     fn unlock(&self, ws: &str, id: &str) -> Res<()> {
-        let f = format!("{}.tflock", self.path(ws));
+        let f = format!("{}.lock", self.path(ws));
         let (held, etag) = self.holder(&f)?.ok_or("the state is not locked")?;
         same_lock(&held, id)?;
         self.call("DELETE", &format!("o/{}", escape(&f, false)), &[("If-Match", &etag)], None)?.check("deleting the lock file failed").map(drop)
