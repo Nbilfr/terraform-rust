@@ -85,7 +85,7 @@ fn shape(body: &Body, s: &Block, header: Range, scope: &dyn Scope, vars: &Vars) 
         }
     }
     for (k, a) in &s.attrs {
-        if let Some(v) = as_blocks(body, k, a, header, scope, vars, &mut diags) {
+        if let Some(v) = (!modern(s)).then(|| as_blocks(body, k, a, header, scope, vars, &mut diags)).flatten() {
             out.insert(k.clone(), v);
         }
         if a.required && !out.contains_key(k) && !body.attrs.iter().any(|x| x.name == *k) {
@@ -100,11 +100,11 @@ fn shape(body: &Body, s: &Block, header: Range, scope: &dyn Scope, vars: &Vars) 
         let ty = nb.block.ty();
         let mut items: Vec<(Option<Str>, Value)> = Vec::new();
         let (mut unknown, mut n) = (false, 0);
-        for b in expand(body, k, scope, vars, &mut diags) {
-            let Some((b, label, vars)) = b else {
+        for (b, label, vars, undecided) in expand(body, k, nb.nesting == Nesting::Map, scope, vars, &mut diags) {
+            if undecided {
                 unknown = true;
                 continue;
-            };
+            }
             n += 1;
             match shape(b, &nb.block, header_of(b, header), scope, &vars) {
                 Ok(v) => items.push((label, v)),
@@ -145,17 +145,41 @@ fn shape(body: &Body, s: &Block, header: Range, scope: &dyn Scope, vars: &Vars) 
         };
         out.insert(k.clone(), v);
     }
+    // Arguments that may also be written as blocks.
+    let repeatable: Vec<&Str> = if modern(s) {
+        Vec::new()
+    } else {
+        s.attrs.iter().filter(|(k, a)| object_elem(&a.ty).is_some() && !body.attrs.iter().any(|x| x.name == **k)).map(|(k, _)| k).collect()
+    };
     for b in &body.blocks {
         let dynamic = &*b.ty == "dynamic" && !s.blocks.contains_key("dynamic");
-        let name = if dynamic { b.labels.first().map_or(&b.ty, |l| &l.0) } else { &b.ty };
-        let block_attr = s.attrs.get(name).is_some_and(|a| object_elem(&a.ty).is_some());
-        if !s.blocks.contains_key(name) && !block_attr {
-            let hint = if s.attrs.contains_key(name) {
+        if dynamic && b.labels.is_empty() {
+            diags.push(Diag::error("Missing type for dynamic", "All dynamic blocks must have 1 labels (type).").at(brace(b.header())));
+            continue;
+        }
+        let name = if dynamic { &b.labels[0].0 } else { &b.ty };
+        let nested = s.blocks.get(name);
+        if nested.is_none() && !repeatable.contains(&name) {
+            // Generated blocks are refused without a suggestion.
+            let hint = if dynamic {
+                String::new()
+            } else if s.attrs.contains_key(name) {
                 format!(" Did you mean to define argument {}? If so, use the equals sign to assign it a value.", go_quote(name))
             } else {
-                suggest(name, s.blocks.keys().map(|k| &**k))
+                suggest(name, s.blocks.keys().chain(repeatable.iter().copied()).map(|k| &**k))
             };
             diags.push(Diag::error("Unsupported block type", format!("Blocks of type {} are not expected here.{hint}", go_quote(name))).at(b.ty_r));
+            continue;
+        }
+        if dynamic {
+            continue;
+        }
+        let want = usize::from(nested.is_some_and(|n| n.nesting == Nesting::Map));
+        if b.labels.len() > want {
+            let detail = if want == 0 { format!("No labels are expected for {name} blocks.") } else { format!("Only 1 labels (key) are expected for {name} blocks.") };
+            diags.push(Diag::error(format!("Extraneous label for {name}"), detail).at(b.labels[want].1));
+        } else if b.labels.len() < want {
+            diags.push(Diag::error(format!("Missing key for {name}"), format!("All {name} blocks must have 1 labels (key).")).at(brace(b.header())));
         }
     }
     if crate::diag::has_errors(&diags) { Err(diags) } else { Ok(Value::object(out)) }
@@ -184,6 +208,24 @@ fn object_elem(t: &Type) -> Option<&Type> {
     }
 }
 
+/// Whether a schema uses something the legacy plugin SDK could not express,
+/// in which case block syntax is never taken for an argument.
+fn modern(s: &Block) -> bool {
+    let attr = |a: &Attr| {
+        a.nested.is_some()
+            || match &a.ty {
+                Type::Tuple(_) | Type::Object(_) => true,
+                Type::Map(e) if matches!(**e, Type::Object(_)) => true,
+                Type::List(e) | Type::Set(e) | Type::Map(e) => match &**e {
+                    Type::List(x) | Type::Set(x) | Type::Map(x) => !matches!(**x, Type::Str | Type::Num | Type::Bool),
+                    _ => false,
+                },
+                _ => false,
+            }
+    };
+    s.attrs.values().any(attr) || s.blocks.values().any(|n| modern(&n.block))
+}
+
 /// Some older resource types accept block syntax for list-of-object arguments.
 fn as_blocks(body: &Body, name: &Str, a: &Attr, header: Range, scope: &dyn Scope, vars: &Vars, diags: &mut Diags) -> Option<Value> {
     let Type::Object(o) = object_elem(&a.ty)? else { return None };
@@ -196,9 +238,15 @@ fn as_blocks(body: &Body, name: &Str, a: &Attr, header: Range, scope: &dyn Scope
     let inner = Block { attrs: attrs.collect(), ..Block::default() };
     let mut items = Vec::new();
     let mut found = false;
-    for b in expand(body, name, scope, vars, diags) {
+    for (b, _, vars, undecided) in expand(body, name, false, scope, vars, diags) {
         found = true;
-        let Some((b, _, vars)) = b else { return Some(Value::unknown(a.ty.clone())) };
+        if undecided {
+            // Whatever is written in such a block is not known yet.
+            let written = |k: &Str| b.attrs.iter().any(|x| x.name == *k) || b.blocks.iter().any(|x| x.ty == *k);
+            let item = inner.attrs.iter().map(|(k, a)| (k.clone(), if written(k) { Value::unknown(a.ty.clone()) } else { Value::null(a.ty.clone()) }));
+            items.push(Value::object(item.collect()));
+            continue;
+        }
         match shape(b, &inner, header, scope, &vars) {
             Ok(v) => items.push(v),
             Err(e) => diags.extend(e),
@@ -207,29 +255,52 @@ fn as_blocks(body: &Body, name: &Str, a: &Attr, header: Range, scope: &dyn Scope
     found.then(|| Value::tuple(items).convert(&a.ty).ok()).flatten()
 }
 
-type Expanded<'b> = Option<(&'b Body, Option<Str>, Vars)>;
+/// A block's body, label and variables, and whether how many there are is
+/// still unknown.
+type Expanded<'b> = (&'b Body, Option<Str>, Vars, bool);
 
-/// Blocks of one type, including those generated by `dynamic` blocks. An
-/// entry of `None` stands for an unknown number of blocks.
-fn expand<'b>(body: &'b Body, name: &Str, scope: &dyn Scope, vars: &Vars, diags: &mut Diags) -> Vec<Expanded<'b>> {
+/// Blocks of one type, including those generated by `dynamic` blocks.
+fn expand<'b>(body: &'b Body, name: &Str, labeled: bool, scope: &dyn Scope, vars: &Vars, diags: &mut Diags) -> Vec<Expanded<'b>> {
     let mut out = Vec::new();
     for b in &body.blocks {
         if b.ty == *name {
-            out.push(Some((&b.body, b.labels.first().map(|l| l.0.clone()), vars.clone())));
+            if b.labels.len() == usize::from(labeled) {
+                out.push((&b.body, b.labels.first().map(|l| l.0.clone()), vars.clone(), false));
+            }
             continue;
         }
         if &*b.ty != "dynamic" || b.labels.first().is_none_or(|l| l.0 != *name) {
             continue;
         }
-        let mut fail = |s: &str, d: &str, r: Range| diags.push(Diag::error(s, d).at(r));
-        let Some(content) = b.body.blocks.iter().find(|c| &*c.ty == "content") else {
-            fail("Missing content block", "A dynamic block must have a nested block of type \"content\" to describe the body of each generated block.", b.header());
+        let mut fail = |s: &str, d: String, r: Range| diags.push(Diag::error(s, d).at(r));
+        let mut sound = true;
+        for a in &b.body.attrs {
+            if !(matches!(&*a.name, "for_each" | "iterator") || labeled && &*a.name == "labels") {
+                fail("Unsupported argument", format!("An argument named {} is not expected here.", go_quote(&a.name)), a.name_r);
+                sound = false;
+            }
+        }
+        for c in b.body.blocks.iter().filter(|c| &*c.ty != "content") {
+            fail("Unsupported block type", format!("Blocks of type {} are not expected here.", go_quote(&c.ty)), c.ty_r);
+            sound = false;
+        }
+        for required in ["for_each", "labels"] {
+            if (required == "for_each" || labeled) && b.body.attr(required).is_none() {
+                fail("Missing required argument", format!("The argument {} is required, but no definition was found.", go_quote(required)), b.header());
+                sound = false;
+            }
+        }
+        let Some(each) = b.body.attr("for_each").filter(|_| sound) else { continue };
+        let mut contents = b.body.blocks.iter().filter(|c| &*c.ty == "content");
+        let (content, extra) = (contents.next(), contents.next());
+        let Some(content) = content else {
+            fail("Missing dynamic content block", "A dynamic block must have a nested block of type \"content\" to describe the body of each generated block.".into(), b.header());
             continue;
         };
-        let Some(each) = b.body.attr("for_each") else {
-            fail("Missing required argument", "The argument \"for_each\" is required, but no definition was found.", b.header());
+        if let Some(extra) = extra {
+            fail("Extraneous dynamic content block", "Only one nested content block is allowed for each dynamic block.".into(), extra.header());
             continue;
-        };
+        }
         let iter = b.body.attr("iterator").and_then(|a| a.expr.keyword().cloned()).unwrap_or(name.clone());
         let coll = match eval::eval_with(&each.expr, scope, vars.clone()) {
             Ok(v) => v,
@@ -239,12 +310,12 @@ fn expand<'b>(body: &'b Body, name: &Str, scope: &dyn Scope, vars: &Vars, diags:
             }
         };
         if !coll.is_known() {
-            out.push(None);
+            out.push((&content.body, None, vars.clone(), true));
             continue;
         }
         let Some(items) = eval::iterate(&coll) else {
             let why = if coll.is_null() { "Cannot use a null value in for_each.".into() } else { format!("Cannot use a {} value in for_each. An iterable collection is required.", coll.ty.friendly()) };
-            fail("Invalid dynamic for_each value", &why, each.expr.r);
+            fail("Invalid dynamic for_each value", why, each.expr.r);
             continue;
         };
         for (k, v) in items {
@@ -259,7 +330,7 @@ fn expand<'b>(body: &'b Body, name: &Str, scope: &dyn Scope, vars: &Vars, diags:
                 }
                 None => None,
             };
-            out.push(Some((&content.body, label, vars)));
+            out.push((&content.body, label, vars, false));
         }
     }
     out
