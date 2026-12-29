@@ -526,6 +526,17 @@ impl Core {
                 }
             };
             let given = given.filter(|g| v.nullable || !g.is_null());
+            if let Some(why) = v.deprecated.as_ref().filter(|_| m == 0 && given.as_ref().is_some_and(|g| g.is_known() && !g.is_null())) {
+                let mut d = Diag::warning("Deprecated variable got a value", why.clone()).at(v.deprecated_r);
+                d.around = Some(v.range);
+                self.report(d);
+            }
+            if let Some(a) = md.parent.and_then(|p| self.cfg.modules[p].calls[&path[path.len() - 1].0].args.iter().find(|a| a.name == *name)) {
+                if !v.ephemeral && given.as_ref().is_some_and(|g| g.deep_marks() & EPHEMERAL != 0) {
+                    self.report(Diag::error("Ephemeral value not allowed", "This input variable is not declared as accepting a ephemeral values, so it cannot be set to a result derived from an ephemeral value.").at(a.expr.r));
+                    return Err(());
+                }
+            }
             let val = match (given, &v.default) {
                 (Some(g), _) => match v.defaults.apply(&g).convert(&v.ty) {
                     Ok(x) => x,
@@ -748,6 +759,11 @@ impl Core {
                 Err(()) if lenient => Value::unknown(o.ty.as_ref().map_or(Type::Dyn, |(t, _)| t.clone())),
                 Err(()) => return Err(()),
             };
+            // Test runs and stacks use modules that do hand these out.
+            if m == 0 && o.ephemeral && !self.quiet {
+                self.report(Diag::error("Ephemeral output not allowed", "Ephemeral outputs are not allowed in context of a root module").at(o.range));
+                return Err(());
+            }
             if !o.ephemeral && v.deep_marks() & EPHEMERAL != 0 {
                 self.report(Diag::error("Ephemeral value not allowed", "This output value is not declared as returning an ephemeral value, so it cannot be set to a result derived from an ephemeral value.").at(o.expr.r));
                 return Err(());
@@ -909,6 +925,12 @@ impl Core {
         let Some(e) = each else { return Ok(vec![(Key::None, Rep::default())]) };
         let v = s.heed(self.eval(e, s)?, e.r);
         let bad = |d: String| bad("Invalid for_each argument", d, e.r);
+        let wrong_type = || {
+            let mut d = Diag::error("Invalid for_each argument", format!("The given \"for_each\" argument value is unsuitable: the \"for_each\" argument must be a map, or set of strings, and you have provided a value of type {}.", v.ty.friendly())).at(e.r);
+            d.values = s.facts(e, None);
+            self.report(d);
+            Err(())
+        };
         if v.deep_marks() & SENSITIVE != 0 && v.marks & SENSITIVE != 0 {
             return bad("Sensitive values, or values derived from sensitive values, cannot be used as for_each arguments. If used, the sensitive value could be exposed as a resource instance key.".into());
         }
@@ -917,6 +939,10 @@ impl Core {
         }
         let set = matches!(v.ty, Type::Set(_));
         let unknown = !v.is_known() || (set && v.seq().iter().any(|x| !x.is_known()));
+        // A type that can never do is known to be wrong before the value is.
+        if unknown && !matches!(v.ty, Type::Set(_) | Type::Map(_) | Type::Object(_) | Type::Dyn) {
+            return wrong_type();
+        }
         if unknown && validating {
             let s = || Value::unknown(Type::Str);
             return Ok(vec![(Key::None, Rep { count: None, each: Some((s(), Value::unknown(v.ty.elem().cloned().unwrap_or(Type::Dyn)))) })]);
@@ -936,7 +962,7 @@ impl Core {
             return Ok(m.iter().map(|(k, x)| (Key::Str(k.clone()), Rep { count: None, each: Some((Value::str(k), x.clone())) })).collect());
         }
         if !set {
-            return bad(format!("The given \"for_each\" argument value is unsuitable: the \"for_each\" argument must be a map, or set of strings, and you have provided a value of type {}.", v.ty.friendly()));
+            return wrong_type();
         }
         if let Some(x) = v.seq().iter().find(|x| x.as_str().is_none()) {
             self.report(Diag::error("Invalid for_each set argument", if x.is_null() {

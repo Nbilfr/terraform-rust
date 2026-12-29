@@ -866,6 +866,7 @@ impl Loader<'_> {
             }
         }
         let (description, deprecated) = (self.string(body, "description"), self.string(body, "deprecated"));
+        let deprecated_r = body.attr("deprecated").map_or(r, |a| Range { end: a.expr.r.end, ..a.name_r });
         let old = self.m.vars.get(&name);
         if !self.over {
             if let Some(o) = old {
@@ -874,7 +875,7 @@ impl Loader<'_> {
             }
             let (ty, defaults) = given_ty.unwrap_or((Type::Dyn, Defaults::default()));
             let v = Variable {
-                name: name.clone(), ty, literal: literal.unwrap_or(true), defaults, default: given, sensitive: flags[0], ephemeral: flags[1], constant: flags[2], deprecated,
+                name: name.clone(), ty, literal: literal.unwrap_or(true), defaults, default: given, sensitive: flags[0], ephemeral: flags[1], constant: flags[2], deprecated, deprecated_r,
                 nullable: nullable.unwrap_or(true), description: description.unwrap_or_default(), validations, range: r,
             };
             self.m.vars.insert(name, v);

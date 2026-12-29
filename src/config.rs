@@ -42,6 +42,8 @@ pub struct Variable {
     /// Usable before anything is installed.
     pub constant: bool,
     pub deprecated: Option<String>,
+    /// Where the `deprecated` argument is.
+    pub deprecated_r: Range,
     pub nullable: bool,
     pub description: String,
     pub validations: Vec<Validation>,

@@ -234,6 +234,34 @@ pub fn dep_names(core: &Core, i: usize) -> Vec<String> {
     v
 }
 
+/// A resource's arguments may not be written in terms of the resource itself.
+fn refers_to_itself(core: &Core, c: &Ctx) -> Result<(), ()> {
+    let res = &c.addr.res;
+    let mut all = Vec::new();
+    crate::refcheck::gather(&c.res.body, &c.schema, &[], &mut all);
+    let mut found = None;
+    for (e, _) in &all {
+        e.refs(&mut |root, steps, at| {
+            let name = |i: usize| match steps.get(i) {
+                Some(Step::Attr(n, _)) => Some(&**n),
+                _ => None,
+            };
+            let (own, next) = match res.data {
+                true => (&**root == "data" && name(0) == Some(&*res.ty) && name(1) == Some(&*res.name), 2),
+                false => (**root == *res.ty && name(0) == Some(&*res.name), 1),
+            };
+            // Another instance of the same resource is fair game.
+            let elsewhere = matches!(steps.get(next), Some(Step::Index(v, _)) if to_key(v).is_some_and(|k| k != c.addr.key));
+            if own && !elsewhere {
+                found.get_or_insert(at);
+            }
+        });
+    }
+    let Some(at) = found else { return Ok(()) };
+    core.report(Diag::error("Self-referential block", format!("Configuration for {} may not refer to itself.", c.name)).at(at));
+    Err(())
+}
+
 /// Whether replacement must create first, for itself or something above it.
 pub fn creates_first(core: &Core) -> Vec<bool> {
     let own: Vec<bool> = core.graph.res.iter().map(|(m, k)| core.cfg.modules[*m].resources[k].create_before_destroy).collect();
@@ -520,6 +548,7 @@ impl<'a> Planner<'a> {
         let core = self.core;
         let a = &c.addr;
         let old_id = obj.as_ref().filter(|_| prior.is_some()).map_or(Ok(None), |o| c.identity(o))?;
+        refers_to_itself(core, c)?;
         let config = c.config()?;
         if !c.conditions(None, true) {
             return Err(());
