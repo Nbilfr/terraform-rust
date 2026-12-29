@@ -23,11 +23,13 @@ Reference: Terraform 1.18.0-dev. "Identical" means both binaries ran the same in
 | Rust source | about 58,000 lines, one crate, no Go |
 | Built-in functions | 236 test expressions, 235 identical |
 | CLI commands: init, plan, apply, destroy, test, state, workspace, import, console, fmt | tested scenarios identical apart from generated ids and ordering |
-| Full comparison suite | 878 of 943 steps identical; 46 of the other 65 differ only in ids, timings or line order |
+| Full comparison suite | 881 of 943 steps identical; 42 of the other 62 differ only in ids, timings or line order |
 | Unit tests | 99 pass |
-| Terraform Cloud | mock server only; small differences remain in 5 of 10 scenarios. Not tested against HCP Terraform |
-| Windows x86_64 | the only platform tested |
-| Linux, macOS, BSD | not run yet |
+| Terraform Cloud | 10 of 10 scenarios produce the same output against a mock server. Not tested against HCP Terraform |
+| Release binary (Windows x86_64) | 11 MB; the original built from the same source is 129 MB |
+| Windows x86_64 | the only platform tested (GNU and MSVC both build) |
+| Linux ARM64 (musl) | builds, not run |
+| Other Linux, Android, macOS, BSD | not built or run yet |
 
 ### Known gaps
 
