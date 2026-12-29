@@ -1,6 +1,7 @@
 //! Functions that translate between text formats: YAML, character encodings,
 //! password hashes and RSA ciphertext.
 
+use crate::{codepages, gobase64};
 use crate::eval::FnErr;
 use crate::num::Num;
 use crate::value::{go_quote, Str, Type, Value, V};
@@ -459,32 +460,101 @@ enum Charset {
     Utf8,
     /// Byte order, and whether a byte order mark is used.
     Utf16 { big: bool, mark: bool },
-    /// Code points up to a limit map straight to bytes.
-    Direct(u32),
-    Table(&'static encoding_rs::Encoding),
+    Ascii,
+    /// One byte per character, looked up in a table.
+    Page(&'static [u16; 256]),
+    /// GB 2312 in seven bits, switched with `~{` and `~}`.
+    Hz,
+    Multi(&'static encoding_rs::Encoding),
 }
 
-fn charset(name: &str) -> R<(Charset, String)> {
-    let up = name.to_ascii_uppercase();
-    let c = match &*up {
-        "UTF-8" | "CSUTF8" => Charset::Utf8,
-        "UTF-16" | "CSUTF16" => Charset::Utf16 { big: true, mark: true },
-        "UTF-16BE" | "CSUTF16BE" => Charset::Utf16 { big: true, mark: false },
-        "UTF-16LE" | "CSUTF16LE" => Charset::Utf16 { big: false, mark: false },
-        "US-ASCII" | "ASCII" | "ISO-IR-6" | "ANSI_X3.4-1968" | "ANSI_X3.4-1986" | "ISO_646.IRV:1991" | "ISO646-US" | "US" | "IBM367" | "CP367" | "CSASCII" => Charset::Direct(0x7f),
-        "ISO-8859-1" | "ISO_8859-1" | "ISO_8859-1:1987" | "ISO-IR-100" | "LATIN1" | "L1" | "IBM819" | "CP819" | "CSISOLATIN1" => Charset::Direct(0xff),
-        _ => match encoding_rs::Encoding::for_label(name.as_bytes()) {
-            Some(e) if e != encoding_rs::REPLACEMENT && e != encoding_rs::UTF_8 => Charset::Table(e),
-            _ => return bad(1, format!("{} is not a supported IANA encoding name or alias in this Terraform version", go_quote(name))),
+/// The encoding an IANA name stands for, and what messages call it.
+fn charset(name: &str) -> R<(Charset, &'static str)> {
+    let low = name.to_ascii_lowercase();
+    let unknown = || bad(1, format!("{} is not a supported IANA encoding name or alias in this Terraform version", go_quote(name)));
+    let Ok(at) = codepages::NAMES.binary_search_by(|(n, _)| (*n).cmp(&low)) else { return unknown() };
+    let shown = codepages::NAMES[at].1;
+    let c = match shown {
+        "UTF-8" => Charset::Utf8,
+        "UTF-16" => Charset::Utf16 { big: true, mark: true },
+        "UTF-16BE" => Charset::Utf16 { big: true, mark: false },
+        "UTF-16LE" => Charset::Utf16 { big: false, mark: false },
+        "US-ASCII" => Charset::Ascii,
+        "HZ-GB-2312" => Charset::Hz,
+        _ => match codepages::PAGES.iter().find(|(n, _)| *n == shown) {
+            Some((_, table)) => Charset::Page(table),
+            None => {
+                let label = match shown {
+                    "Extended_UNIX_Code_Packed_Format_for_Japanese" => "EUC-JP",
+                    other => other,
+                };
+                match encoding_rs::Encoding::for_label(label.as_bytes()) {
+                    Some(e) => Charset::Multi(e),
+                    None => return unknown(),
+                }
+            }
         },
     };
-    let shown = match &c {
-        Charset::Direct(0x7f) => "US-ASCII".into(),
-        Charset::Direct(_) => "ISO-8859-1".into(),
-        Charset::Table(e) => e.name().into(),
-        _ => up,
-    };
     Ok((c, shown))
+}
+
+fn hz_encode(s: &str) -> Option<Vec<u8>> {
+    let (mut out, mut wide) = (Vec::new(), false);
+    for c in s.chars() {
+        if c.is_ascii() {
+            if std::mem::take(&mut wide) {
+                out.extend_from_slice(b"~}");
+            }
+            out.push(c as u8);
+            if c == '~' {
+                out.push(b'~');
+            }
+            continue;
+        }
+        let mut utf8 = [0; 4];
+        let (bytes, _, lost) = encoding_rs::GBK.encode(c.encode_utf8(&mut utf8));
+        // Only the two-byte area that GB 2312 covers can be written.
+        let [high @ 0xa1..=0xf7, low @ 0xa1..=0xfe] = *bytes else { return None };
+        if lost {
+            return None;
+        }
+        if !std::mem::replace(&mut wide, true) {
+            out.extend_from_slice(b"~{");
+        }
+        out.extend_from_slice(&[high & 0x7f, low & 0x7f]);
+    }
+    if wide {
+        out.extend_from_slice(b"~}");
+    }
+    Some(out)
+}
+
+fn hz_decode(b: &[u8]) -> Option<String> {
+    let (mut out, mut wide, mut i) = (String::new(), false, 0);
+    while i < b.len() {
+        match (b[i], b.get(i + 1).copied()) {
+            (b'~', Some(b'{')) if !wide => wide = true,
+            (b'~', Some(b'}')) if wide => wide = false,
+            (b'~', Some(b'~')) if !wide => out.push('~'),
+            (b'~', Some(b'\n')) if !wide => {}
+            (c, _) if !wide && c < 0x80 && c != b'~' => {
+                out.push(c as char);
+                i += 1;
+                continue;
+            }
+            (high @ 0x21..=0x77, Some(low @ 0x21..=0x7e)) if wide => {
+                let pair = [high | 0x80, low | 0x80];
+                let (text, lost) = encoding_rs::GBK.decode_without_bom_handling(&pair);
+                if lost {
+                    return None;
+                }
+                out.push_str(&text);
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some(out)
 }
 
 pub fn encode_text(s: &str, name: &str) -> R {
@@ -496,13 +566,22 @@ pub fn encode_text(s: &str, name: &str) -> R {
             let units = mark.then_some(0xfeff).into_iter().chain(s.encode_utf16());
             units.flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
         }
-        Charset::Direct(max) => {
-            if s.chars().any(|c| c as u32 > max) {
-                return lost();
+        Charset::Ascii => match s.is_ascii() {
+            true => s.as_bytes().to_vec(),
+            false => return lost(),
+        },
+        Charset::Page(table) => {
+            let byte = |c: char| table.iter().position(|v| *v != 0xffff && u32::from(*v) == c as u32).map(|b| b as u8);
+            match s.chars().map(byte).collect::<Option<Vec<u8>>>() {
+                Some(b) => b,
+                None => return lost(),
             }
-            s.chars().map(|c| c as u8).collect()
         }
-        Charset::Table(e) => match e.encode(s) {
+        Charset::Hz => match hz_encode(s) {
+            Some(b) => b,
+            None => return lost(),
+        },
+        Charset::Multi(e) => match e.encode(s) {
             (b, _, false) => b.into_owned(),
             _ => return lost(),
         },
@@ -512,10 +591,7 @@ pub fn encode_text(s: &str, name: &str) -> R {
 
 pub fn decode_text(s: &str, name: &str) -> R {
     let (c, shown) = charset(name)?;
-    let b = B64.decode(s).or_else(|e| match e {
-        base64::DecodeError::InvalidByte(at, _) | base64::DecodeError::InvalidLastSymbol(at, _) => bad(0, format!("the given value has an invalid base64 symbol at offset {at}")),
-        _ => bad(0, format!("the given value has an invalid base64 symbol at offset {}", s.len())),
-    })?;
+    let b = gobase64::decode(s).or_else(|at| bad(0, format!("the given value has an invalid base64 symbol at offset {at}")))?;
     let text = match c {
         Charset::Utf8 => String::from_utf8(b).ok(),
         Charset::Utf16 { mut big, mark } => {
@@ -530,14 +606,17 @@ pub fn decode_text(s: &str, name: &str) -> R {
             let units: Vec<u16> = body.chunks_exact(2).map(|p| if big { u16::from_be_bytes([p[0], p[1]]) } else { u16::from_le_bytes([p[0], p[1]]) }).collect();
             if body.len() % 2 == 0 { String::from_utf16(&units).ok() } else { None }
         }
-        Charset::Direct(max) => b.iter().all(|x| *x as u32 <= max).then(|| b.iter().map(|x| *x as char).collect()),
-        Charset::Table(e) => match e.decode_without_bom_handling(&b) {
+        Charset::Ascii => b.is_ascii().then(|| b.iter().map(|x| *x as char).collect()),
+        Charset::Page(table) => b.iter().map(|x| Some(table[usize::from(*x)]).filter(|v| *v != 0xffff).and_then(|v| char::from_u32(v.into()))).collect(),
+        Charset::Hz => hz_decode(&b),
+        Charset::Multi(e) => match e.decode_without_bom_handling(&b) {
             (t, false) => Some(t.into_owned()),
             _ => None,
         },
     };
+    // UTF-8 may legitimately hold the replacement character.
     match text {
-        Some(t) if !t.contains('\u{fffd}') => Ok(Value::str(t)),
+        Some(t) if shown == "UTF-8" || !t.contains('\u{fffd}') => Ok(Value::str(t)),
         _ => bad(0, format!("the given string contains symbols that are not defined for {shown}")),
     }
 }
@@ -564,7 +643,7 @@ pub fn bcrypt(s: &str, cost: i64) -> R {
 pub fn rsa_decrypt(text: &str, key: &str) -> R {
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::DecodePrivateKey;
-    let Ok(data) = B64.decode(text) else {
+    let Ok(data) = gobase64::decode(text) else {
         return bad(0, format!("failed to decode input {}: cipher text must be base64-encoded", go_quote(text)));
     };
     let key = key.trim();
@@ -576,7 +655,15 @@ pub fn rsa_decrypt(text: &str, key: &str) -> R {
     } else {
         rsa::RsaPrivateKey::from_pkcs1_pem(key).map_err(|e| e.to_string()).or_else(|e| rsa::RsaPrivateKey::from_pkcs8_pem(key).map_err(|_| e))
     };
+    // Keys of kinds Go's SSH package does not know are turned away by type.
+    let kind = key.split_once("-----BEGIN ").and_then(|(_, r)| r.split_once("-----")).map(|(k, _)| k);
+    if let Some(kind) = kind.filter(|k| !matches!(*k, "RSA PRIVATE KEY" | "PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY" | "OPENSSH PRIVATE KEY" | "ENCRYPTED PRIVATE KEY")) {
+        return bad(1, format!("invalid private key: ssh: unsupported key type {}", go_quote(kind)));
+    }
     let k = parsed.or_else(|e| {
+        if e.contains("message is incomplete") {
+            return bad(1, "invalid ASN1 data in the given private key: truncated tag or length");
+        }
         let why = if key.contains("-----BEGIN") { e } else { "ssh: no key found".to_string() };
         bad(1, format!("invalid private key: {why}"))
     })?;

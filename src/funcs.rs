@@ -17,7 +17,6 @@ use base64::Engine;
 use num_bigint::BigInt;
 use sha2::Digest;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -86,7 +85,7 @@ static TABLE: &[(&str, &str, F)] = &[
     ("anytrue", "l>b", |a, _| all_any(&a[0], true)),
     ("basename", "s>s", |a, _| ok_str(basename(s(&a[0])))),
     ("base64decode", "s>s", |a, _| {
-        let Ok(b) = B64.decode(s(&a[0])) else {
+        let Ok(b) = crate::gobase64::decode(s(&a[0])) else {
             return fail(format!("failed to decode base64 data {}", go_quote(s(&a[0]))));
         };
         match String::from_utf8(b) {
@@ -121,30 +120,19 @@ static TABLE: &[(&str, &str, F)] = &[
         Ok(Value::list(ety, chunks.into_iter().map(|c| Value::list(elem_ty(&a[0]), c.to_vec())).collect()))
     }),
     ("cidrhost", "sn>s", |a, _| {
-        let (ip, len, bits) = cidr(s(&a[0])).map_err(|e| FnErr::new(e.msg))?;
-        let host = n(&a[1]).to_bigint().ok_or(FnErr::arg(1, "a whole number is required"))?;
-        let size = BigInt::from(1) << (bits - len);
-        let zero = BigInt::from(0);
-        if host >= size || host < -&size {
-            return fail(format!("prefix of {len} does not accommodate a host numbered {host}"));
-        }
-        let off = if host < zero { &size + &host } else { host };
-        ok_str(show_ip(ip + u128::try_from(off).unwrap_or(0), bits))
+        let host = n(&a[1]).to_bigint().ok_or(FnErr::new("value must be a whole number"))?;
+        crate::cidr::host(s(&a[0]), &host).map(Value::str)
     }),
-    ("cidrnetmask", "s>s", |a, _| {
-        let (ip, len, bits) = cidr(s(&a[0])).map_err(|e| FnErr::new(e.msg))?;
-        if bits != 32 {
-            return fail(format!("IPv6 addresses cannot have a netmask: {}/{len}", show_ip(ip, bits)));
-        }
-        ok_str(show_ip(mask(len, 32), 32))
-    }),
+    ("cidrnetmask", "s>s", |a, _| crate::cidr::netmask(s(&a[0])).map(Value::str)),
     ("cidrsubnet", "snn>s", |a, _| {
-        let (ip, len, bits) = cidr(s(&a[0])).map_err(|e| FnErr::new(e.msg))?;
-        let new = int(a, 1)?;
-        let num = n(&a[2]).to_bigint().ok_or(FnErr::arg(2, "a whole number is required"))?;
-        subnet(ip, len, bits, new, &num).map(Value::str)
+        let new = n(&a[1]).to_i64().ok_or(FnErr::new("value must be a whole number, between -9223372036854775808 and 9223372036854775807"))?;
+        let num = n(&a[2]).to_bigint().ok_or(FnErr::new("value must be a whole number"))?;
+        crate::cidr::subnet(s(&a[0]), new, &num).map(Value::str)
     }),
-    ("cidrsubnets", "s*n>a", |a, _| cidr_subnets(a)),
+    ("cidrsubnets", "s*n>a", |a, _| {
+        let lengths: Vec<BigInt> = a[1..].iter().enumerate().map(|(i, v)| n(v).to_bigint().ok_or(FnErr::arg(i + 1, "value must be a whole number, between -9223372036854775808 and 9223372036854775807"))).collect::<Result<_, _>>()?;
+        crate::cidr::subnets(s(&a[0]), &lengths).map(strings)
+    }),
     ("coalesce", "*a?~>a", |a, _| {
         let ty = unify(&a.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()).filter(|_| !a.is_empty());
         let ty = ty.ok_or(FnErr::new("all arguments must have the same type"))?;
@@ -254,7 +242,7 @@ static TABLE: &[(&str, &str, F)] = &[
         format(s(&a[0]), &a[1..]).map(Value::str).map_err(|e| FnErr::new(e.msg))
     }),
     ("formatdate", "ss>s", |a, _| {
-        let t = parse_time(s(&a[1])).map_err(|e| FnErr::arg(1, e))?;
+        let t = read_time(s(&a[1]), true).map_err(|e| FnErr::arg(1, e))?;
         format_date(s(&a[0]), &t).map(Value::str)
     }),
     ("formatlist", "s*a?~>a", |a, _| format_list(a)),
@@ -568,7 +556,7 @@ static TABLE: &[(&str, &str, F)] = &[
         Ok(Value::num(t))
     }),
     ("timeadd", "ss>s", |a, _| {
-        let t = parse_time(s(&a[0])).map_err(FnErr::new)?;
+        let t = read_time(s(&a[0]), true).map_err(FnErr::new)?;
         let d = parse_duration(s(&a[1])).map_err(FnErr::new)?;
         ok_str(show_time(t.unix + (t.nanos as i128 + d).div_euclid(1_000_000_000) as i64, t.offset))
     }),
@@ -1529,73 +1517,6 @@ fn format_list(a: &[Value]) -> R {
 
 // ---- Networks ----
 
-fn mask(len: u32, bits: u32) -> u128 {
-    let all = if bits == 32 { u32::MAX as u128 } else { u128::MAX };
-    if len == 0 { 0 } else { all & (all << (bits - len)) }
-}
-
-fn show_ip(ip: u128, bits: u32) -> String {
-    if bits == 32 { Ipv4Addr::from(ip as u32).to_string() } else { Ipv6Addr::from(ip).to_string() }
-}
-
-/// Network address, prefix length and address width. Like Terraform, leading
-/// zeros in IPv4 octets are accepted for backward compatibility.
-fn cidr(t: &str) -> Result<(u128, u32, u32), FnErr> {
-    let invalid = || FnErr::arg(0, format!("invalid CIDR expression: invalid CIDR address: {t}"));
-    let (addr, len) = t.split_once('/').ok_or_else(invalid)?;
-    let fixed: Vec<&str> = addr.split('.').map(|o| match o.trim_start_matches('0') { "" => "0", x => x }).collect();
-    let addr = if addr.contains(':') { addr.to_string() } else { fixed.join(".") };
-    let ip: IpAddr = addr.parse().map_err(|_| invalid())?;
-    let (ip, bits) = match ip {
-        IpAddr::V4(i) => (u32::from(i) as u128, 32),
-        IpAddr::V6(i) => (u128::from(i), 128),
-    };
-    let len: u32 = len.parse().ok().filter(|l| *l <= bits).ok_or_else(invalid)?;
-    Ok((ip & mask(len, bits), len, bits))
-}
-
-fn subnet(ip: u128, len: u32, bits: u32, new: i64, num: &BigInt) -> Result<String, FnErr> {
-    let total = len as i64 + new;
-    if new < 0 || total > bits as i64 {
-        return fail(format!("insufficient address space to extend prefix of {len} by {new}"));
-    }
-    let max = BigInt::from(1) << new as u64;
-    let idx = if *num < BigInt::from(0) { &max + num } else { num.clone() };
-    if idx < BigInt::from(0) || idx >= max {
-        return fail(format!("prefix extension of {new} does not accommodate a subnet numbered {num}"));
-    }
-    let shift = bits - total as u32;
-    let off = if shift >= 128 { 0 } else { u128::try_from(idx).unwrap_or(0) << shift };
-    Ok(format!("{}/{total}", show_ip(ip | off, bits)))
-}
-
-fn cidr_subnets(a: &[Value]) -> R {
-    let (ip, len, bits) = cidr(s(&a[0]))?;
-    let mut at = BigInt::from(ip);
-    let end = BigInt::from(ip) + (BigInt::from(1) << (bits - len));
-    let mut out = Vec::new();
-    for i in 1..a.len() {
-        let new = int(a, i)?;
-        if new < 1 {
-            return bad(i, "must extend prefix by at least one bit");
-        }
-        let total = len as i64 + new;
-        if total > bits as i64 {
-            let family = if bits == 32 { "IPv4" } else { "IPv6" };
-            return bad(i, format!("would extend prefix to {total} bits, which is too long for an {family} address"));
-        }
-        let size = BigInt::from(1) << (bits as i64 - total) as u64;
-        // Subnets must start on a multiple of their own size.
-        at = ((&at + &size - 1) / &size) * &size;
-        if &at + &size > end {
-            return bad(i, format!("not enough remaining address space for a subnet with a prefix of {total} bits"));
-        }
-        out.push(format!("{}/{total}", show_ip(u128::try_from(at.clone()).unwrap_or(0), bits)));
-        at += size;
-    }
-    Ok(strings(out))
-}
-
 // ---- Time ----
 
 pub struct Time {
@@ -1648,51 +1569,13 @@ pub fn rfc3339(unix: i64) -> String {
 }
 
 pub fn parse_time(t: &str) -> Result<Time, String> {
-    let bad = |m: &str| format!("not a valid RFC3339 timestamp: {m}");
-    let b = t.as_bytes();
-    let num = |r: std::ops::Range<usize>| -> Option<i64> {
-        t.get(r).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse().ok())
-    };
-    let sep = |i: usize, c: u8| b.get(i) == Some(&c);
-    if t.is_empty() {
-        return Err(bad("end of string before year"));
-    }
-    if num(0..4).is_none() {
-        return Err(bad(&format!("cannot use {} as year", go_quote(t))));
-    }
-    if !(sep(4, b'-') && sep(7, b'-') && sep(10, b'T') && sep(13, b':') && sep(16, b':')) {
-        return Err(bad("cannot use the given string as a date and time"));
-    }
-    let get = |r, what: &str| num(r).ok_or_else(|| bad(&format!("invalid {what}")));
-    let (y, mo, d) = (get(0..4, "year")?, get(5..7, "month")?, get(8..10, "day")?);
-    let (h, mi, se) = (get(11..13, "hour")?, get(14..16, "minute")?, get(17..19, "second")?);
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&mo) || d < 1 || d > days[(mo - 1) as usize] || h > 23 || mi > 59 || se > 59 {
-        return Err(bad("a date or time component is out of range"));
-    }
-    let mut i = 19;
-    let mut nanos = 0;
-    if sep(i, b'.') {
-        let from = i + 1;
-        i = from;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == from {
-            return Err(bad("missing fractional seconds"));
-        }
-        nanos = format!("{:0<9}", &t[from..i])[..9].parse().unwrap_or(0);
-    }
-    let offset = match b.get(i) {
-        Some(b'Z') if b.len() == i + 1 => 0,
-        Some(c @ (b'+' | b'-')) if b.len() == i + 6 && sep(i + 3, b':') => {
-            let o = get(i + 1..i + 3, "UTC offset")? * 3600 + get(i + 4..i + 6, "UTC offset")? * 60;
-            if *c == b'-' { -o } else { o }
-        }
-        _ => return Err(bad("missing or invalid UTC offset")),
-    };
-    Ok(Time { unix: days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - offset, nanos, offset })
+    read_time(t, false)
+}
+
+fn read_time(t: &str, strict: bool) -> Result<Time, String> {
+    let p = crate::gotime::parse(t, strict)?;
+    let unix = days_from_civil(p.year, p.month, p.day) * 86400 + p.hour * 3600 + p.minute * 60 + p.second - p.offset;
+    Ok(Time { unix, nanos: p.nanos, offset: p.offset })
 }
 
 /// Go duration syntax such as `1h30m`, in nanoseconds.
@@ -1738,6 +1621,12 @@ fn format_date(f: &str, t: &Time) -> Result<String, FnErr> {
     let mut out = String::new();
     let mut r = f;
     while let Some(c) = r.chars().next() {
+        // Two quotes stand for one, inside a literal or outside.
+        if let Some(rest) = r.strip_prefix("''") {
+            out.push('\'');
+            r = rest;
+            continue;
+        }
         if c == '\'' {
             let mut j = 1;
             loop {
@@ -1791,16 +1680,17 @@ fn format_date(f: &str, t: &Time) -> Result<String, FnErr> {
             "ZZZ" | "ZZZZ" => zone(t.offset, false),
             _ => {
                 let why = match c {
-                    'Y' => "must have either two or four \"Y\" characters",
-                    'M' => "must have between one and four \"M\" characters",
-                    'D' => "must have either one or two \"D\" characters",
-                    'E' => "must have either three or four \"E\" characters",
-                    'h' => "must have either one or two \"h\" characters",
-                    'H' => "must have either one or two \"H\" characters",
-                    'A' | 'a' => "must have exactly two \"A\" characters",
-                    'm' => "must have either one or two \"m\" characters",
-                    's' => "must have either one or two \"s\" characters",
-                    'Z' => "must have one, three, four or five \"Z\" characters",
+                    'Y' => "year must either be \"YY\" or \"YYYY\"",
+                    'M' => "month must be \"M\", \"MM\", \"MMM\", or \"MMMM\"",
+                    'D' => "day of month must either be \"D\" or \"DD\"",
+                    'E' => "day of week must either be \"EEE\" or \"EEEE\"",
+                    'h' => "24-hour must either be \"h\" or \"hh\"",
+                    'H' => "12-hour must either be \"H\" or \"HH\"",
+                    'A' => "must be \"AA\"",
+                    'a' => "must be \"aa\"",
+                    'm' => "minute must either be \"m\" or \"mm\"",
+                    's' => "second must either be \"s\" or \"ss\"",
+                    'Z' => "timezone must be Z, ZZZZ, or ZZZZZ",
                     _ => return bad(0, format!("invalid date format verb {}", go_quote(tok))),
                 };
                 return bad(0, format!("invalid date format verb {}: {why}", go_quote(tok)));
@@ -1826,6 +1716,34 @@ pub fn uuid4() -> Result<String, String> {
     Ok(show_uuid(&b))
 }
 
+/// The forms a UUID may be written in: plain, hyphenated, braced or as a URN.
+fn parse_uuid(text: &str) -> Result<Vec<u8>, String> {
+    let invalid = || "invalid UUID format".to_string();
+    let body = match text.len() {
+        32 | 36 => text,
+        45 => {
+            let prefix = text.get(..9).ok_or_else(invalid)?;
+            if !prefix.eq_ignore_ascii_case("urn:uuid:") {
+                return Err(format!("invalid urn prefix: {}", go_quote(prefix)));
+            }
+            &text[9..]
+        }
+        // The characters around a braced UUID are not looked at.
+        38 => text.get(1..37).ok_or_else(invalid)?,
+        other => return Err(format!("invalid UUID length: {other}")),
+    };
+    let hyphens: &[usize] = if body.len() == 36 { &[8, 13, 18, 23] } else { &[] };
+    if hyphens.iter().any(|i| body.as_bytes()[*i] != b'-') {
+        return Err(invalid());
+    }
+    let digits: Vec<u8> = body.bytes().enumerate().filter(|(i, _)| !hyphens.contains(i)).map(|(_, c)| c).collect();
+    if digits.len() != 32 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid());
+    }
+    let nibble = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    Ok(digits.chunks(2).map(|p| nibble(p[0]) << 4 | nibble(p[1])).collect())
+}
+
 fn uuid5(ns: &str, name: &str) -> Result<String, FnErr> {
     let last = match ns {
         "dns" => 0x10u8,
@@ -1839,13 +1757,7 @@ fn uuid5(ns: &str, name: &str) -> Result<String, FnErr> {
         b[3] = last;
         b
     } else {
-        let h: String = ns.chars().filter(|c| *c != '-').collect();
-        let ok = ns.len() == 36 && h.len() == 32 && h.bytes().all(|c| c.is_ascii_hexdigit());
-        if !ok {
-            let why = if matches!(ns.len(), 32 | 36 | 38 | 41 | 45) { "invalid UUID format".to_string() } else { format!("invalid UUID length: {}", ns.len()) };
-            return fail(format!("uuidv5() doesn't support namespace {ns} ({why})"));
-        }
-        (0..16).filter_map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()).collect()
+        parse_uuid(ns).map_err(|why| FnErr::new(format!("uuidv5() doesn't support namespace {ns} ({why})")))?
     };
     let d = sha1::Sha1::new().chain_update(ns_bytes).chain_update(name).finalize();
     let mut b = [0u8; 16];
