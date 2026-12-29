@@ -339,8 +339,8 @@ impl Cloud {
         };
         match crate::version::Constraint::parse(&wanted) {
             Ok(c) if c.allows(&ours) => None,
-            Ok(_) => Some(format!("The local Terraform version ({}) does not meet the version requirements for remote workspace {}/{} ({wanted}).", crate::config::VERSION, self.set.organization, w.text("name"))),
-            Err(_) => Some(format!("The remote workspace specified an invalid Terraform version or constraint ({theirs}), and it isn't possible to determine whether the local Terraform version ({}) is compatible.", crate::config::VERSION)),
+            Ok(_) => Some(format!("The local Terraform version ({}) does not meet the version requirements for remote workspace {}/{} ({wanted}).", crate::config::VERSION_FULL, self.set.organization, w.text("name"))),
+            Err(_) => Some(format!("The remote workspace specified an invalid Terraform version or constraint ({theirs}), and it isn't possible to determine whether the local Terraform version ({}) is compatible.", crate::config::VERSION_FULL)),
         }
     }
 
@@ -408,10 +408,20 @@ fn json_outputs(data: &[u8]) -> Json {
     Json::Obj(items.collect())
 }
 
+/// The documented JSON form of the state about to be written, which only
+/// commands holding the provider schemas can produce.
+pub static JSON_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Set once a state has been read through the `cloud` block.
+pub static JSON_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Remote for Cloud {
     fn get(&self, ws: &str) -> Result<Option<Vec<u8>>, String> {
         let id = self.workspace_id(ws)?;
         let api = &self.conn()?.api;
+        if self.set.cloud {
+            JSON_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let d = match api.get(&format!("workspaces/{id}/current-state-version")) {
             Ok(d) => d,
             Err(Fail::NotFound) => return Ok(None),
@@ -435,15 +445,42 @@ impl Remote for Cloud {
             l != lineage || s > serial
         });
         let md5: String = crate::backend::web::hex(crate::backend::web::md5(data));
-        let mut attrs = vec![
-            ("lineage", Json::str(lineage)), ("serial", Json::int(serial)), ("md5", Json::str(md5)), ("force", Json::Bool(force)),
-            ("state", Json::str(crate::backend::web::b64(data))),
-            ("json-state-outputs", Json::str(crate::backend::web::b64(json_outputs(data).compact()))),
-        ];
         let run = env("TFE_RUN_ID");
-        let relations = run.iter().map(|r| ("run", "runs", r.as_str())).collect();
-        attrs.shrink_to_fit();
-        api.call("POST", &format!("workspaces/{id}/state-versions"), Some(&document("state-versions", attrs, relations))).map_err(|e| format!("error uploading state: {e}"))?;
+        let create = |inline: bool| {
+            let mut attrs = vec![
+                ("lineage", Json::str(&lineage)), ("serial", Json::int(serial)), ("md5", Json::str(&md5)), ("force", Json::Bool(force)),
+                ("json-state-outputs", Json::str(crate::backend::web::b64(json_outputs(data).compact().as_bytes()))),
+            ];
+            if inline {
+                attrs.push(("state", Json::str(crate::backend::web::b64(data))));
+            }
+            let relations = run.iter().map(|r| ("run", "runs", r.as_str())).collect();
+            api.call("POST", &format!("workspaces/{id}/state-versions"), Some(&document("state-versions", attrs, relations)))
+        };
+        let fail = |e: Fail| format!("error uploading state: {e}");
+        let full = crate::core::lock(&JSON_STATE).take();
+        // HCP Terraform takes the contents at addresses it hands out; the
+        // `remote` backend and older servers take them with the request.
+        if self.set.cloud {
+            match create(false) {
+                Ok(d) => {
+                    let version = d.one();
+                    let url = version.text("hosted-state-upload-url");
+                    if !url.is_empty() {
+                        api.upload(url, data).map_err(fail)?;
+                        let json = version.text("hosted-json-state-upload-url");
+                        if let Some(full) = full.filter(|_| !json.is_empty()) {
+                            api.upload(json, full.as_bytes()).map_err(fail)?;
+                        }
+                        api.get(&format!("state-versions/{}", version.id())).map_err(fail)?;
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.to_string().contains("param is missing or the value is empty: state") => {}
+                Err(e) => return Err(fail(e)),
+            }
+        }
+        create(true).map_err(fail)?;
         Ok(())
     }
 

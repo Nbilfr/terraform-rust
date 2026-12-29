@@ -457,7 +457,21 @@ fn show(s: &Session, a: &Args) -> Result<i32, Diags> {
 
 // ---- state ----
 
-fn save(acc: &Access, st: &State) -> Result<(), Diags> {
+/// Readies the documented JSON form of a state about to be written, for the
+/// backends that take it. Best effort: the state is saved either way.
+fn describe(s: &Session, a: &Args, st: &State) {
+    if !crate::cloud::JSON_WANTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let full = any_config(s).and_then(|cfg| reading_core(s, a, cfg, st.clone())).ok().and_then(|core| {
+        core.enter(Phase::Validate);
+        crate::jsonout::state(&core).ok()
+    });
+    *lock(&crate::cloud::JSON_STATE) = full.map(|j| j.compact());
+}
+
+fn save(s: &Session, a: &Args, acc: &Access, st: &State) -> Result<(), Diags> {
+    describe(s, a, st);
     acc.write(st).map_err(|e| Diag::error("Failed to save the state", e).into())
 }
 
@@ -665,6 +679,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
                     return Err(unsaved(format!("cannot import state with serial {} over newer state with serial {}", new.serial, old.serial)).into());
                 }
             }
+            describe(s, &a, &new);
             acc.replace(&new).map_err(unsaved)?;
             Ok(0)
         }
@@ -690,7 +705,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
             if dry {
                 return Ok(0);
             }
-            save(&acc, &st)?;
+            save(s, &a, &acc, &st)?;
             println!("Successfully removed {} resource instance(s).", gone.len());
             Ok(0)
         }
@@ -799,9 +814,9 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
                 }
             }
             if let (Some(o), Some(d)) = (&other, &dest) {
-                save(o, d)?;
+                save(s, &a, o, d)?;
             }
-            save(&acc, &st)?;
+            save(s, &a, &acc, &st)?;
             report("Move");
             println!("Successfully moved {} object(s).", moved.len());
             Ok(0)
@@ -837,7 +852,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
                     i.provider = i.provider.replace(&old, &format!("provider[\"{t}\"]"));
                 }
             }
-            save(&acc, &st)?;
+            save(s, &a, &acc, &st)?;
             println!("\nSuccessfully replaced provider for {} resources.", resources.len());
             Ok(0)
         }
@@ -876,7 +891,7 @@ fn taint(s: &Session, a: &Args, on: bool) -> Result<i32, Diags> {
         return Err(Diag::error("Resource instance is not tainted", format!("Resource instance {addr} is not currently tainted, and so it cannot be untainted.")).into());
     }
     o.tainted = on;
-    save(&acc, &st)?;
+    save(s, a, &acc, &st)?;
     println!("Resource instance {addr} has been {}.", if on { "marked as tainted" } else { "successfully untainted" });
     Ok(0)
 }
@@ -1564,7 +1579,7 @@ fn import(s: &Session, a: &Args) -> Result<i32, Diags> {
         s.show(drain(&core));
         return Ok(1);
     }
-    save(&acc, &lock(&core.state).clone())?;
+    save(s, a, &acc, &lock(&core.state).clone())?;
     println!("{}", crate::render::color("[reset][green]\nImport successful!\n\nThe resources that were imported are shown above. These resources are now in\nyour Terraform state and will henceforth be managed by Terraform.\n[reset]", s.color));
     s.show(drain(&core));
     Ok(0)

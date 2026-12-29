@@ -420,6 +420,9 @@ impl Op<'_> {
             self.say(&format!("[reset][yellow]{how} using the UI or API[reset]"));
             return Ok(false);
         }
+        if answer.is_none() {
+            return Err(Stop::Said(fail("Error asking approve: EOF", "")));
+        }
         if answer.as_deref().map(str::trim) == Some(word) {
             return Ok(true);
         }
@@ -695,7 +698,8 @@ impl Op<'_> {
         }
         let mut approved_elsewhere = false;
         if !self.auto {
-            if !self.s.input {
+            // The `remote` backend asks all the same and finds no answer.
+            if !self.s.input && self.cloud.set.cloud {
                 return Err(Stop::Said(fail("Cannot confirm apply due to -input=false. Please handle run confirmation in the UI.", "")));
             }
             let name = self.ws.text("name");

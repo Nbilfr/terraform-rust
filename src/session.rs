@@ -226,7 +226,9 @@ impl Session {
     /// `ask`, for the commands that never turned colour on for their prompts.
     pub fn ask_in(&self, query: &str, detail: &str, color: bool) -> Option<String> {
         let body: String = detail.lines().map(|l| format!("  {l}\n")).collect();
-        print!("{}\n{body}\n  {}", crate::render::color(&format!("[reset][bold]{query}[reset]"), color), crate::render::color("[bold]Enter a value:[reset] ", color));
+        // A blank line only sets off a description that is there.
+        let body = if body.is_empty() { body } else { body + "\n" };
+        print!("{}\n{body}  {}", crate::render::color(&format!("[reset][bold]{query}[reset]"), color), crate::render::color("[bold]Enter a value:[reset] ", color));
         let _ = std::io::stdout().flush();
         let l = read_line();
         // Nothing was typed at the end of input, so no line needs ending.

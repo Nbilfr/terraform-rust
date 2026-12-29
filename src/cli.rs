@@ -1569,6 +1569,9 @@ fn apply_cmd(s: &Session, a: &Args, destroy: bool) -> Result<i32, Diags> {
     if refreshing {
         st.checks = None;
     }
+    if let Ok(full) = crate::jsonout::state(&core) {
+        *lock(&crate::cloud::JSON_STATE) = Some(full.compact());
+    }
     if let Err(e) = store.to.as_ref().unwrap_or(&acc).write(&st) {
         core.report(Diag::error("Failed to save state", e));
     }
