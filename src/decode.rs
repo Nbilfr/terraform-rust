@@ -210,7 +210,7 @@ fn object_elem(t: &Type) -> Option<&Type> {
 
 /// Whether a schema uses something the legacy plugin SDK could not express,
 /// in which case block syntax is never taken for an argument.
-fn modern(s: &Block) -> bool {
+pub fn modern(s: &Block) -> bool {
     let attr = |a: &Attr| {
         a.nested.is_some()
             || match &a.ty {

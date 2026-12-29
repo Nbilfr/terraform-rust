@@ -22,6 +22,8 @@ pub struct Block {
     pub blocks: BTreeMap<Str, NestedBlock>,
     /// Set for deprecated ones, to the message that explains it, if any.
     pub deprecated: Option<Str>,
+    /// Whether the provider may fill the block in when configuration does not.
+    pub computed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +181,7 @@ impl Block {
                 }
                 6 if f.int() != 0 => b.deprecated = b.deprecated.or(Some("".into())),
                 7 if !f.bytes().is_empty() => b.deprecated = Some(f.str().into()),
+                8 => b.computed = f.int() != 0,
                 _ => {}
             }
         }
@@ -191,6 +194,87 @@ impl Block {
             attrs.insert(k.clone(), wrap(b.nesting, b.block.ty()));
         }
         Type::object(attrs)
+    }
+
+    /// The configuration as a provider receives it: a computed collection of
+    /// blocks that was not written is null rather than empty.
+    pub fn prepare_computed(&self, v: &Value) -> Value {
+        fn any(b: &Block) -> bool {
+            b.computed || b.blocks.values().any(|n| any(&n.block))
+        }
+        let Some(m) = v.entries() else { return v.clone() };
+        if !any(self) {
+            return v.clone();
+        }
+        let out = m.iter().map(|(k, v)| {
+            let nv = match self.blocks.get(k) {
+                Some(n) => {
+                    let collection = !matches!(n.nesting, Nesting::Single | Nesting::Group);
+                    let empty = v.entries().map_or_else(|| v.is_known() && v.seq().is_empty(), BTreeMap::is_empty);
+                    if collection && n.block.computed && empty {
+                        Value::null(v.ty.clone())
+                    } else {
+                        map_elems(n.nesting, v, &|e| n.block.prepare_computed(e))
+                    }
+                }
+                None => v.clone(),
+            };
+            (k.clone(), nv)
+        });
+        Value { v: V::Map(Arc::new(out.collect())), ..v.clone() }
+    }
+
+    /// What a resource of a plugin on the old SDK returned, with the blocks it
+    /// left null or unknown put into the shape the schema promises.
+    pub fn normalize_legacy(&self, v: &Value) -> Value {
+        fn dynamic(t: &Type) -> bool {
+            match t {
+                Type::Dyn => true,
+                Type::List(e) | Type::Set(e) | Type::Map(e) => dynamic(e),
+                Type::Tuple(t) => t.iter().any(dynamic),
+                Type::Object(o) => o.attrs.values().any(dynamic),
+                _ => false,
+            }
+        }
+        if v.is_null() {
+            return Value::null(self.ty());
+        }
+        let Some(m) = v.entries() else { return v.clone() };
+        let mut out = m.clone();
+        for (k, b) in &self.blocks {
+            let Some(x) = m.get(k) else { continue };
+            let ty = b.block.ty();
+            if dynamic(&ty) {
+                continue;
+            }
+            let each = |x: &Value| x.seq().iter().map(|e| b.block.normalize_legacy(e)).collect::<Vec<_>>();
+            let new = match b.nesting {
+                Nesting::Single | Nesting::Group if !x.is_known() => b.block.unknown_stub(),
+                Nesting::Group if x.is_null() => b.block.empty(),
+                Nesting::Single | Nesting::Group => b.block.normalize_legacy(x),
+                Nesting::List if !x.is_known() => Value::list(ty, vec![b.block.unknown_stub()]),
+                Nesting::List => Value::list(ty, each(x)),
+                Nesting::Set if !x.is_known() => Value::set(ty, vec![b.block.unknown_stub()]),
+                Nesting::Set => Value::set(ty, each(x)),
+                Nesting::Map => x.clone(),
+            };
+            out.insert(k.clone(), new);
+        }
+        Value { v: V::Map(Arc::new(out)), ..v.clone() }
+    }
+
+    fn unknown_stub(&self) -> Value {
+        let mut m: BTreeMap<Str, Value> = self.attrs.iter().map(|(k, a)| (k.clone(), Value::unknown(a.ty.clone()))).collect();
+        for (k, b) in &self.blocks {
+            let v = match b.nesting {
+                Nesting::Single | Nesting::Group => b.block.unknown_stub(),
+                Nesting::List => Value::list(b.block.ty(), vec![b.block.unknown_stub()]),
+                Nesting::Set => Value::set(b.block.ty(), vec![b.block.unknown_stub()]),
+                Nesting::Map => Value::map(b.block.ty(), BTreeMap::new()),
+            };
+            m.insert(k.clone(), v);
+        }
+        Value::object(m)
     }
 
     /// The value of a block whose configuration sets nothing.
@@ -447,11 +531,19 @@ fn could_produce(shape: Shape, prior: &Value, config: &Value) -> bool {
     if prior.raw_eq(config) {
         return true;
     }
-    let (Some(p), Some(c)) = (prior.entries(), config.entries()) else { return false };
+    if matches!(config.ty, Type::Set(_)) {
+        return false;
+    }
+    // Only what is in the prior value has to be accounted for.
+    let Some(p) = prior.entries() else { return true };
+    let Some(c) = config.entries() else { return p.is_empty() };
     p.iter().all(|(k, pv)| {
         let Some(cv) = c.get(k) else { return false };
         if pv.raw_eq(cv) {
             return true;
+        }
+        if matches!(cv.ty, Type::Set(_)) {
+            return false;
         }
         let (mode, inner) = match (shape.attrs().get(k), shape) {
             (Some(Attr { nested: Some(n), .. }), _) => (n.nesting, Shape::Attrs(&n.attrs)),
@@ -462,8 +554,16 @@ fn could_produce(shape: Shape, prior: &Value, config: &Value) -> bool {
             },
             _ => return false,
         };
-        let (pe, ce) = (each(mode, pv), each(mode, cv));
-        mode != Nesting::Set && pe.len() == ce.len() && pe.iter().zip(&ce).all(|(p, c)| could_produce(inner, p, c))
+        match mode {
+            Nesting::Single | Nesting::Group => could_produce(inner, pv, cv),
+            _ => match (&pv.v, &cv.v) {
+                (V::Seq(p), V::Seq(c)) => p.len() <= c.len() && p.iter().zip(c.iter()).all(|(p, c)| could_produce(inner, p, c)),
+                (V::Map(p), V::Map(c)) => p.iter().all(|(k, p)| c.get(k).is_some_and(|c| could_produce(inner, p, c))),
+                (V::Seq(p), _) => p.is_empty(),
+                (V::Map(p), _) => p.is_empty(),
+                _ => true,
+            },
+        }
     })
 }
 

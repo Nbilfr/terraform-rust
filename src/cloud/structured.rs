@@ -56,7 +56,7 @@ fn block(j: Option<&Json>) -> Result<Block, String> {
         let n = |k: &str| b.get(k).and_then(Json::as_i64).unwrap_or(0);
         Ok((Str::from(k.as_str()), NestedBlock { nesting: nesting(b.get("nesting_mode")), block: block(b.get("block"))?, min: n("min_items"), max: n("max_items") }))
     }).collect::<Result<_, String>>()?;
-    Ok(Block { version: 0, attrs: attributes(j.get("attributes"))?, blocks, deprecated: None })
+    Ok(Block { version: 0, attrs: attributes(j.get("attributes"))?, blocks, deprecated: None, computed: false })
 }
 
 /// Makes unknown, or marks, the parts of a value that the mask selects.

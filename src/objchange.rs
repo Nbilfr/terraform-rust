@@ -105,8 +105,12 @@ fn valid_block(s: &Block, prior: &Value, config: &Value, planned: &Value, path: 
             out.push((path, format!("planned value {} for unknown dynamic block", spelled(&planned))));
             continue;
         }
+        if config.is_null() && nb.block.computed {
+            continue;
+        }
         if !planned.is_known() {
-            out.push((path, "planned unknown value for non-computed block".into()));
+            let what = if nb.block.computed { "configured" } else { "non-computed" };
+            out.push((path, format!("planned unknown value for {what} block")));
             continue;
         }
         const UNKNOWN_ELEMENT: &str = "element representing nested block must not be unknown itself; set nested attribute values to unknown instead";
@@ -292,6 +296,14 @@ fn compatible_block(s: &Block, planned: &Value, actual: &Value, path: &str, out:
         let ty = nb.block.ty();
         let (p, x) = (member(planned, name, &Type::Dyn), member(actual, name, &Type::Dyn));
         let path = at(path, name);
+        if nb.block.computed {
+            if x.is_null() && nb.nesting != Nesting::Single {
+                return out.push((path, "null block value after apply".into()));
+            }
+            if !p.is_known() {
+                return compatible_value(&p, &x, "", out);
+            }
+        }
         match nb.nesting {
             Nesting::Single | Nesting::Group => {
                 if p.is_known() || !x.is_null() {

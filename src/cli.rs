@@ -324,12 +324,12 @@ fn run(cmd: &str, args: &[String]) -> i32 {
     let parse = |args: &[String], spec: &str| Args::parse_after(words, args, spec);
     let parsed = match cmd {
         "init" => parse(args, "backend backend-config= get upgrade lockfile= migrate-state reconfigure force-copy input lock lock-timeout= compact-warnings from-module= test-directory= json var= var-file= plugin-dir= policies= ignore-remote-version enable-pluggable-state-storage-experiment state-provider-lock-file="),
-        "test" => parse(args, "filter= json junit-xml= parallelism= run-parallelism= test-directory= verbose var= var-file= cloud-run= repair compact-warnings"),
+        "test" => parse(args, "filter= json junit-xml= parallelism= run-parallelism= test-directory= verbose var= var-file= cloud-run= repair compact-warnings allow-deferral"),
         "query" => parse(args, "json generate-config-out= policies= var= var-file="),
         "validate" => parse(args, "query json no-tests test-directory= var= var-file= compact-warnings"),
-        "plan" => parse(args, &spec("out= detailed-exitcode generate-config-out= policies=")),
-        "apply" | "destroy" => parse(args, &spec("auto-approve force policies=")),
-        "refresh" => parse(args, &spec("auto-approve force")),
+        "plan" => parse(args, &spec("out= detailed-exitcode generate-config-out= policies= allow-deferral")),
+        "apply" | "destroy" => parse(args, &spec("auto-approve force policies= allow-deferral")),
+        "refresh" => parse(args, &spec("auto-approve force allow-deferral")),
         "fmt" => parse(args, "list write diff check recursive"),
         "output" => parse(args, "json raw state="),
         "show" => parse(args, "json var= var-file="),
@@ -433,6 +433,11 @@ fn run(cmd: &str, args: &[String]) -> i32 {
     }
     if matches!(cmd, "validate" | "plan" | "apply" | "destroy" | "refresh" | "query") && !(cmd == "validate" && a.on("json", false)) {
         s.show(crate::cliconf::get().override_warning().into_iter().collect());
+    }
+    // Deferred changes are an experiment, which this build does not carry.
+    if matches!(cmd, "plan" | "apply" | "destroy" | "refresh" | "test") && a.on("allow-deferral", false) {
+        s.show(vec![Diag::error("Failed to parse command-line flags", "The -allow-deferral flag is only valid in experimental builds of Terraform.")]);
+        return 1;
     }
     if matches!(cmd, "plan" | "apply" | "destroy" | "refresh") && a.get("state").is_some_and(|p| !p.is_empty()) {
         s.show(vec![Diag::warning("Deprecated flag: -state", "Use the \"path\" attribute within the \"local\" backend to specify a file for state storage")]);

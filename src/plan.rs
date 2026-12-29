@@ -110,6 +110,7 @@ impl<'a> Ctx<'a> {
             Some(_) => ignore_changes(self.res, s, &before, &plain),
             None => plain.clone(),
         };
+        let conf = s.prepare_computed(&conf);
         let proposed = proposed_new(s, &before, &conf);
         let p = self.prov.plan(&self.addr.res.ty, s, &before, &proposed, &conf, private, &self.meta(), id);
         if self.core.report_provider(p.diags, &self.name, Some((&self.res.body, self.res.range))) {
@@ -371,7 +372,10 @@ impl<'a> Planner<'a> {
         if core.report_provider(r.diags, name, None) {
             return Err(());
         }
-        let v = r.state.ok_or(())?;
+        let mut v = r.state.ok_or(())?;
+        if !crate::decode::modern(s) {
+            v = s.normalize_legacy(&v);
+        }
         crate::ui::event(a, crate::ui::Hook::RefreshDone(&id_of(&v)));
         if !r.private.is_empty() {
             o.private = r.private;
