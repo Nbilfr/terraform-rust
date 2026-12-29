@@ -145,7 +145,7 @@ static TABLE: &[(&str, &str, F)] = &[
     }),
     ("cidrsubnets", "s*n>a", |a, _| cidr_subnets(a)),
     ("coalesce", "*a?~>a", |a, _| {
-        let ty = unify(&a.iter().map(|v| v.ty.clone()).collect::<Vec<_>>());
+        let ty = unify(&a.iter().map(|v| v.ty.clone()).collect::<Vec<_>>()).filter(|_| !a.is_empty());
         let ty = ty.ok_or(FnErr::new("all arguments must have the same type"))?;
         for v in a {
             if !v.is_known() {
@@ -226,7 +226,8 @@ static TABLE: &[(&str, &str, F)] = &[
         if !matches!(a[0].ty, Type::List(_) | Type::Tuple(_)) {
             return bad(0, format!("cannot read elements from {}", a[0].ty.friendly()));
         }
-        let (l, i) = (a[0].seq(), int(a, 1)?);
+        let l = a[0].seq();
+        let i = n(&a[1]).to_i64().ok_or_else(|| FnErr::new("invalid index: value must be a whole number, between -9223372036854775808 and 9223372036854775807"))?;
         if l.is_empty() {
             return fail("cannot use element function with an empty list");
         }
@@ -262,7 +263,7 @@ static TABLE: &[(&str, &str, F)] = &[
     }),
     ("index", "aa>n", |a, _| {
         if !matches!(a[0].ty, Type::List(_) | Type::Tuple(_)) {
-            return bad(0, "argument must be a list or tuple");
+            return fail("argument must be a list or tuple");
         }
         if a[0].seq().is_empty() {
             return fail("cannot search an empty list");
@@ -352,6 +353,9 @@ static TABLE: &[(&str, &str, F)] = &[
         let (vals, keys, search) = (a[0].seq(), a[1].seq(), a[2].seq());
         if vals.len() != keys.len() {
             return fail("length of keys and values should be equal");
+        }
+        if unify(&[a[1].ty.clone(), a[2].ty.clone()]).is_none() {
+            return fail("keys and searchset must be of the same type");
         }
         if search.is_empty() {
             return Ok(Value::list(elem_ty(&a[0]), Vec::new()));
@@ -530,6 +534,9 @@ static TABLE: &[(&str, &str, F)] = &[
         ok_str(g[from as usize..to as usize].concat())
     }),
     ("sum", "a>n", |a, _| {
+        if !is_seq(&a[0]) && !matches!(a[0].ty, Type::Map(_) | Type::Object(..)) {
+            return bad(0, "cannot sum noniterable");
+        }
         if !is_seq(&a[0]) {
             return bad(0, "argument must be list, set, or tuple. Received ".to_string() + &a[0].ty.friendly());
         }
@@ -544,7 +551,14 @@ static TABLE: &[(&str, &str, F)] = &[
             let v = v.convert(&Type::Num).ok().filter(|v| !v.is_null());
             let v = v.ok_or(FnErr::arg(0, "argument must be list, set, or tuple of number values"))?;
             match v.as_num() {
-                Some(x) => t = t.add(x),
+                Some(x) => {
+                    // The only two values that no number lies beyond.
+                    let (up, down) = (Num::Int(1).div(&Num::Int(0)), Num::Int(-1).div(&Num::Int(0)));
+                    if Some(&t) == up.as_ref() && Some(x) == down.as_ref() || Some(&t) == down.as_ref() && Some(x) == up.as_ref() {
+                        return fail("can't compute sum of opposing infinities");
+                    }
+                    t = t.add(x)
+                }
                 None => return Ok(Value::unknown(Type::Num)),
             }
         }
@@ -590,10 +604,13 @@ static TABLE: &[(&str, &str, F)] = &[
         let m = a[0].convert(&Type::map(Type::list(Type::Str))).map_err(|e| FnErr::arg(0, e))?;
         let mut out: BTreeMap<Str, Vec<Value>> = BTreeMap::new();
         for (k, l) in m.entries().into_iter().flatten() {
+            if l.is_null() {
+                return fail("input must not contain null list");
+            }
             for v in l.seq() {
                 match v.as_str() {
                     Some(t) => out.entry(t.into()).or_default().push(Value::str(k)),
-                    None => return bad(0, "input must not contain null values"),
+                    None => return fail("input list must not contain null string"),
                 }
             }
         }

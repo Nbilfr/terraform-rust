@@ -286,9 +286,15 @@ pub fn validate(s: &Session, a: &Args) -> Result<i32, Diags> {
             (Ok(c), Ok(t)) => (c, t),
             (c, t) => return Err(c.err().into_iter().chain(t.err()).flatten().collect()),
         };
+        let mut mixed = crate::wiring::tests(&cfg, &tests, &others);
+        mixed.retain(|d| !cfg.warnings.contains(d));
+        if crate::diag::has_errors(&mixed) {
+            return Err(mixed);
+        }
         let state = State::default();
         let plugins = s.locate_plugins(&cfg, &state, true)?;
         let core = Core::new(cfg, s.opts(BTreeMap::new()), plugins, state)?;
+        lock(&core.diags).extend(mixed);
         validate_all(&core);
         let mut d = core.cfg.warnings.clone();
         d.extend(remarks);
@@ -933,7 +939,10 @@ fn workspace(s: &Session, a: &Args, env: bool) -> Result<i32, Diags> {
     // The old name has no `show`.
     if !["delete", "list", "new", "select"].contains(&sub) && !(sub == "show" && !env) {
         if env {
-            eprintln!("{ENV_DEPRECATED}\n\n{ENV_ADVICE}");
+            match a.on("no-color", false) {
+                true => println!("{ENV_DEPRECATED}\n\n{ENV_ADVICE}"),
+                false => println!("\x1b[33m{ENV_DEPRECATED}\n\n{ENV_ADVICE}\x1b[0m\x1b[0m"),
+            }
         }
         print!("{}", crate::cli::help(if env { "env" } else { "workspace" }, None));
         return Ok(1);

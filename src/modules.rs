@@ -70,6 +70,21 @@ fn misplaced(source: &str, e: Bad) -> Diag {
     }
 }
 
+/// What is wrong with the source of a module that a test run is pointed at.
+pub fn test_source(source: &str, versioned: bool) -> Option<Diag> {
+    let registry = !is_local(source) && registry_address(&split_subdir(source).0).is_some();
+    if versioned {
+        return (!registry).then(|| foreign(source));
+    }
+    if registry || is_local(source) {
+        return None;
+    }
+    Some(match locate(source) {
+        Err(e) => misplaced(source, e),
+        Ok(_) => Diag::error("Invalid module source address", "Only local or registry module sources are currently supported from within test run blocks."),
+    })
+}
+
 /// `file:line` for use inside messages.
 fn line(r: Range) -> String {
     let p = crate::core::place(r);

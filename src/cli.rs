@@ -113,7 +113,11 @@ fn misparsed(cmd: &str, args: &[String], e: String) {
         }
     }
     if hints(cmd, args) {
-        let cmd = if cmd == "state" { "state show" } else { cmd };
+        let cmd = match (cmd, sub) {
+            ("state", _) => "state show",
+            ("test", "cleanup") => "test cleanup",
+            _ => cmd,
+        };
         eprintln!("\nFor more help on using this command, run:\n  terraform {cmd} -help");
     }
     let usage = match (cmd, sub) {
@@ -299,32 +303,51 @@ fn run(cmd: &str, args: &[String]) -> i32 {
         return crate::rpcapi::run(args);
     }
     let spec = |s: &str| format!("{s} {VARS} {STATE} {PLAN}");
+    // The words of a subcommand come before its options. A command that only
+    // has subcommands explains itself when given none it knows.
+    let first = args.first().map_or("", |a| a.as_str());
+    let words = usize::from(match cmd {
+        "state" => matches!(first, "identities" | "list" | "mv" | "pull" | "push" | "replace-provider" | "rm" | "show") || cfg!(feature = "experiments") && first == "migrate",
+        "workspace" | "env" => matches!(first, "delete" | "list" | "new" | "select" | "show"),
+        "providers" => matches!(first, "lock" | "mirror" | "schema"),
+        "metadata" => first == "functions",
+        "test" => first == "cleanup",
+        _ => false,
+    });
+    let kept: Vec<String>;
+    let args = if words == 0 && matches!(cmd, "state" | "workspace" | "env" | "metadata") {
+        kept = args.iter().filter(|a| *a == "-no-color").cloned().collect();
+        &kept[..]
+    } else {
+        args
+    };
+    let parse = |args: &[String], spec: &str| Args::parse_after(words, args, spec);
     let parsed = match cmd {
-        "init" => Args::parse(args, "backend backend-config= get upgrade lockfile= migrate-state reconfigure force-copy input lock lock-timeout= compact-warnings from-module= test-directory= json var= var-file= plugin-dir= policies= ignore-remote-version enable-pluggable-state-storage-experiment state-provider-lock-file="),
-        "test" => Args::parse(args, "filter= json junit-xml= parallelism= run-parallelism= test-directory= verbose var= var-file= cloud-run= repair compact-warnings"),
-        "query" => Args::parse(args, "json generate-config-out= policies= var= var-file="),
-        "validate" => Args::parse(args, "query json no-tests test-directory= var= var-file= compact-warnings"),
-        "plan" => Args::parse(args, &spec("out= detailed-exitcode generate-config-out= policies=")),
-        "apply" | "destroy" => Args::parse(args, &spec("auto-approve force policies=")),
-        "refresh" => Args::parse(args, &spec("auto-approve force")),
-        "fmt" => Args::parse(args, "list write diff check recursive"),
-        "output" => Args::parse(args, "json raw state="),
-        "show" => Args::parse(args, "json var= var-file="),
-        "graph" => Args::parse(args, "type= plan= draw-cycles format= module-depth= verbose var= var-file= compact-warnings"),
-        "get" => Args::parse(args, "update test-directory= var= var-file= compact-warnings"),
-        "version" => Args::parse(args, "json compact-warnings"),
-        "console" => Args::parse(args, "state= plan var= var-file= input compact-warnings scope= target="),
-        "providers" => Args::parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
+        "init" => parse(args, "backend backend-config= get upgrade lockfile= migrate-state reconfigure force-copy input lock lock-timeout= compact-warnings from-module= test-directory= json var= var-file= plugin-dir= policies= ignore-remote-version enable-pluggable-state-storage-experiment state-provider-lock-file="),
+        "test" => parse(args, "filter= json junit-xml= parallelism= run-parallelism= test-directory= verbose var= var-file= cloud-run= repair compact-warnings"),
+        "query" => parse(args, "json generate-config-out= policies= var= var-file="),
+        "validate" => parse(args, "query json no-tests test-directory= var= var-file= compact-warnings"),
+        "plan" => parse(args, &spec("out= detailed-exitcode generate-config-out= policies=")),
+        "apply" | "destroy" => parse(args, &spec("auto-approve force policies=")),
+        "refresh" => parse(args, &spec("auto-approve force")),
+        "fmt" => parse(args, "list write diff check recursive"),
+        "output" => parse(args, "json raw state="),
+        "show" => parse(args, "json var= var-file="),
+        "graph" => parse(args, "type= plan= draw-cycles format= module-depth= verbose var= var-file= compact-warnings"),
+        "get" => parse(args, "update test-directory= var= var-file= compact-warnings"),
+        "version" => parse(args, "json compact-warnings"),
+        "console" => parse(args, "state= plan var= var-file= input compact-warnings scope= target="),
+        "providers" => parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
             Some("lock") => "compact-warnings platform= fs-mirror= net-mirror= enable-plugin-cache test-directory= var= var-file=",
             Some("mirror") => "compact-warnings platform= lock-file var= var-file=",
             Some("schema") => "compact-warnings json var= var-file=",
             _ => "compact-warnings test-directory= var= var-file=",
         }),
-        "login" | "logout" => Args::parse(args, "compact-warnings input"),
-        "metadata" => Args::parse(args, "json"),
-        "modules" => Args::parse(args, "json var= var-file="),
+        "login" | "logout" => parse(args, "compact-warnings input"),
+        "metadata" => parse(args, "json"),
+        "modules" => parse(args, "json var= var-file="),
         // Each subcommand knows its own flags.
-        "state" => Args::parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
+        "state" => parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
             Some("list") => "compact-warnings state= id=",
             Some("identities") => "compact-warnings state= id= json",
             Some("show") => "compact-warnings state= json",
@@ -336,10 +359,10 @@ fn run(cmd: &str, args: &[String]) -> i32 {
             Some("migrate") if cfg!(feature = "experiments") => "source-provider-lock-file= destination-provider-lock-file= upgrade input force-copy json",
             _ => "",
         }),
-        "taint" | "untaint" => Args::parse(args, "allow-missing state= state-out= backup= lock lock-timeout= ignore-remote-version var= var-file= compact-warnings"),
-        "import" => Args::parse(args, "config= allow-missing-config ignore-remote-version input parallelism= state= state-out= backup= lock lock-timeout= var= var-file="),
-        "force-unlock" => Args::parse(args, "force"),
-        "workspace" | "env" => Args::parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
+        "taint" | "untaint" => parse(args, "allow-missing state= state-out= backup= lock lock-timeout= ignore-remote-version var= var-file= compact-warnings"),
+        "import" => parse(args, "config= allow-missing-config ignore-remote-version input parallelism= state= state-out= backup= lock lock-timeout= var= var-file="),
+        "force-unlock" => parse(args, "force"),
+        "workspace" | "env" => parse(args, match args.iter().find(|x| !x.starts_with('-')).map(|x| &**x) {
             Some("list") => "compact-warnings json",
             Some("new") => "compact-warnings lock lock-timeout= state=",
             Some("select") => "compact-warnings or-create",

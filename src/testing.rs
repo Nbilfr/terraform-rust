@@ -473,7 +473,7 @@ impl Runner<'_> {
         let mut diags = Diags::new();
         // Which provider of the test file goes where.
         let mut place: Vec<(ProvKey, ProvKey)> = Vec::new();
-        for (child, own, at) in &r.providers {
+        for (child, own, at, _) in &r.providers {
             let (want, got) = (cfg.modules[0].provider_addr(&child.0), self.provider_addr(f, &own.0));
             if want != got {
                 diags.push(Diag::error("Mismatched provider configuration", format!("Expected {} but was {}.", go_quote(&want.to_string()), go_quote(&got.to_string()))).at(*at));
@@ -550,7 +550,7 @@ impl Runner<'_> {
         let raw = self.raw(f);
         if names.vars.is_empty() {
             for (n, r) in &raw {
-                let ty = f.declared.get(n).or(self.cfg.modules[0].vars.get(n)).map(|v| &v.ty);
+                let ty = f.declared.get(n).or(self.cfg.modules[0].vars.get(n)).map(|v| v.reads_as());
                 match r.value(ty) {
                     Ok(v) => {
                         names.vars.insert(n.clone(), v);
@@ -634,7 +634,7 @@ impl Runner<'_> {
             if let Some(x) = vars.values.get(&v.name) {
                 given.insert(v.name.clone(), x.clone());
             } else if let Some(x) = raw.get(&v.name) {
-                match x.value(Some(&v.ty)) {
+                match x.value(Some(v.reads_as())) {
                     Ok(x) => {
                         given.insert(v.name.clone(), x);
                     }
@@ -1048,7 +1048,7 @@ pub fn check_run(cfg: &Config, f: &File, r: &Run, full: bool, out: &mut Diags) {
         }
     }
     out.extend(r.overrides.iter().filter(|o| !suite::exists(cfg, o)).map(lost));
-    for (_, own, at) in r.providers.iter().filter(|p| !f.providers.contains_key(&p.1)) {
+    for (_, own, at, _) in r.providers.iter().filter(|p| !f.providers.contains_key(&p.1)) {
         out.push(Diag::error(format!("Missing provider definition for {}", shown_provider(own)), "This provider block references a provider definition that does not exist.").at(*at));
     }
 }
@@ -1126,7 +1126,7 @@ pub fn alternates(files: &[File], src: &mut dyn crate::config::ModuleSource, raw
                     if let Some(e) = r.vars.get(&d.name).or(f.vars.get(&d.name)) {
                         v.insert(d.name.clone(), crate::eval::eval(e, &crate::config::Static)?);
                     } else if let Some(x) = raw.get(&d.name) {
-                        v.insert(d.name.clone(), x.value(Some(&d.ty))?);
+                        v.insert(d.name.clone(), x.value(Some(d.reads_as()))?);
                     }
                 }
                 Ok(v)
@@ -1167,6 +1167,12 @@ pub fn run(s: &Session, a: &Args) -> Result<i32, Diags> {
     let cfg = crate::config::load(std::path::Path::new("."), &mut src, &|m| crate::session::declared(&raw, &m.vars))?;
     let (files, warnings) = suite::load(&dir)?;
     let others = alternates(&files, &mut src, &raw)?;
+    let mut mixed = crate::wiring::tests(&cfg, &files, &others);
+    mixed.retain(|d| !cfg.warnings.contains(d));
+    if has_errors(&mixed) {
+        return Err(mixed);
+    }
+    s.show(mixed);
     let (mut left, mut last) = (Leftovers::read(s)?, Diags::new());
     s.show(warnings);
     let wanted: Vec<&File> = if a.get("filter").is_none() {

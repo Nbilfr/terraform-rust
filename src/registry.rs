@@ -708,7 +708,7 @@ pub fn plain(e: &std::io::Error) -> String {
 /// A provider address that somebody typed.
 pub fn typed(s: &str) -> Result<ProviderAddr, String> {
     let parts: Vec<&str> = s.split('/').collect();
-    if parts.is_empty() || parts.len() > 3 {
+    if parts.iter().any(|p| p.is_empty()) || parts.len() > 3 {
         return Err("Invalid provider source string: The \"source\" attribute must be in the format \"[hostname/][namespace/]name\"".into());
     }
     let wrong = |p: &str| p.is_empty() || p.starts_with(['-', '_']) || p.ends_with(['-', '_']) || !p.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
@@ -716,8 +716,9 @@ pub fn typed(s: &str) -> Result<ProviderAddr, String> {
     if wrong(last) {
         return Err(format!("Invalid provider type: Invalid provider type {} in source {}: must contain only letters, digits, and dashes, and may not use leading or trailing dashes\"", go_quote(last), go_quote(s)));
     }
-    if let Some(ns) = parts.len().checked_sub(2).map(|i| parts[i]).filter(|p| wrong(p) && !(*p == "-" && (parts.len() == 2 || parts[0] == "registry.terraform.io"))) {
-        return Err(format!("Invalid provider namespace: Invalid provider namespace {} in source {}: must contain only letters, digits, and dashes, and may not use leading or trailing dashes\"", go_quote(ns), go_quote(s)));
+    if parts.len().checked_sub(2).map(|i| parts[i]).filter(|p| wrong(p) && !(*p == "-" && (parts.len() == 2 || parts[0] == "registry.terraform.io"))).is_some() {
+        // The original names nothing between these quotes.
+        return Err(format!("Invalid provider namespace: Invalid provider namespace \"\" in source {}: must contain only letters, digits, dashes, and underscores, and may not use leading or trailing dashes or underscores\"", go_quote(s)));
     }
     ProviderAddr::parse(s)
 }

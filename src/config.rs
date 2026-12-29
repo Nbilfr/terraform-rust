@@ -33,6 +33,8 @@ pub struct Validation {
 pub struct Variable {
     pub name: Str,
     pub ty: Type,
+    /// Text given for it is taken as it stands, not read as an expression.
+    pub literal: bool,
     pub defaults: Defaults,
     pub default: Option<Value>,
     pub sensitive: bool,
@@ -44,6 +46,13 @@ pub struct Variable {
     pub description: String,
     pub validations: Vec<Validation>,
     pub range: Range,
+}
+
+impl Variable {
+    /// The type that decides how text given for this variable is read.
+    pub fn reads_as(&self) -> &Type {
+        if self.literal { &Type::Str } else { &self.ty }
+    }
 }
 
 #[derive(Clone, Debug)]

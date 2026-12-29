@@ -306,13 +306,22 @@ pub fn lock(s: &Session, a: &Args) -> Result<i32, Diags> {
     let mut reqs = cfg.requirements();
     reqs.retain(|p, _| !p.is_builtin());
     if a.pos.len() > 1 {
-        let mut want = BTreeSet::new();
+        // Every one that is wrong is told, not only the first.
+        let (mut want, mut bad) = (BTreeSet::new(), crate::diag::Diags::new());
         for p in &a.pos[1..] {
-            let p = ProviderAddr::parse(p).map_err(|e| Diag::error("Invalid provider argument", format!("The provider source address {} is invalid: {e}", go_quote(p))))?;
-            if !reqs.contains_key(&p) {
-                return Err(Diag::error("Invalid provider argument", format!("The provider {p} is not required by the current configuration.")).into());
+            match registry::typed(p) {
+                Ok(p) if reqs.contains_key(&p) => {
+                    want.insert(p);
+                }
+                Ok(p) => bad.push(Diag::error("Invalid provider argument", format!("The provider {p} is not required by the current configuration."))),
+                Err(e) => {
+                    let (summary, detail) = e.split_once(": ").unwrap_or(("Invalid provider argument", &e));
+                    bad.push(Diag::error(summary, detail));
+                }
             }
-            want.insert(p);
+        }
+        if !bad.is_empty() {
+            return Err(bad);
         }
         reqs.retain(|p, _| want.contains(p));
     }

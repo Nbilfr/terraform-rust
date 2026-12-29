@@ -97,7 +97,7 @@ fn key(v: &Value) -> Result<Key, String> {
         return Ok(Key::Str(s.into()));
     }
     match v.as_num() {
-        Some(n) => n.to_i64().map(Key::Int).ok_or_else(|| "value must be a whole number, between -9223372036854775808 and 9223372036854775807 inclusive".into()),
+        Some(n) => n.to_i64().map(Key::Int).ok_or_else(|| "value must be a whole number, between -9223372036854775808 and 9223372036854775807".into()),
         None => Err("either a string or an integer is required".into()),
     }
 }

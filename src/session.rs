@@ -27,14 +27,25 @@ pub struct Args {
 impl Args {
     /// `spec` names the options; those ending in `=` take a value.
     pub fn parse(args: &[String], spec: &str) -> Result<Args, String> {
+        Args::parse_after(0, args, spec)
+    }
+
+    /// Like `parse`, for arguments that begin with the words of a subcommand.
+    pub fn parse_after(words: usize, args: &[String], spec: &str) -> Result<Args, String> {
         let spec: Vec<&str> = spec.split_whitespace().chain(["no-color"]).collect();
-        let mut out = Args::default();
-        let mut it = args.iter();
+        let mut out = Args { pos: args[..words].to_vec(), ..Args::default() };
+        // How things are shown may be said anywhere, also after the last option.
+        let (shown, rest): (Vec<&String>, Vec<&String>) = args[words..].iter().partition(|a| *a == "-no-color" || *a == "-compact-warnings" && spec.contains(&"compact-warnings"));
+        out.flags.extend(shown.iter().map(|a| (a[1..].to_string(), "true".to_string())));
+        let mut it = rest.into_iter();
         while let Some(a) = it.next() {
+            if a == "--" {
+                break;
+            }
             let Some(name) = a.strip_prefix("--").or(a.strip_prefix('-')).filter(|n| !n.is_empty()) else {
-                // Options may follow positional arguments.
+                // The first word that is not an option ends the options.
                 out.pos.push(a.clone());
-                continue;
+                break;
             };
             let (name, val) = name.split_once('=').map_or((name, None), |(n, v)| (n, Some(v.to_string())));
             if spec.contains(&name) {
@@ -58,6 +69,7 @@ impl Args {
                 return Err(format!("flag provided but not defined: -{name}"));
             }
         }
+        out.pos.extend(it.cloned());
         Ok(out)
     }
 
@@ -479,7 +491,7 @@ impl Session {
     fn var_values(&self, decl: &BTreeMap<Str, config::Variable>, flags: &[(String, String)]) -> Result<(BTreeMap<Str, Value>, Diags), Diags> {
         let mut out: BTreeMap<Str, Value> = BTreeMap::new();
         let mut diags = Diags::new();
-        let text = |name: &Str, s: &str, from: &str| typed_text(decl.get(name).map_or(&Type::Str, |v| &v.ty), s, from);
+        let text = |name: &Str, s: &str, from: &str| typed_text(decl.get(name).map_or(&Type::Str, |v| v.reads_as()), s, from);
         for name in decl.keys() {
             if let Ok(v) = std::env::var(format!("TF_VAR_{name}")) {
                 out.insert(name.clone(), text(name, &v, &format!("<value for var.{name} from environment variable>"))?);
@@ -528,7 +540,7 @@ impl Session {
     /// Of several for the same one, only the strongest counts.
     pub fn given_vars(&self, decl: &BTreeMap<Str, config::Variable>) -> Result<Vec<Given>, Diags> {
         let mut out: BTreeMap<Str, Given> = BTreeMap::new();
-        let text = |name: &Str, s: &str, from: &str| typed_text(decl.get(name).map_or(&Type::Str, |v| &v.ty), s, from);
+        let text = |name: &Str, s: &str, from: &str| typed_text(decl.get(name).map_or(&Type::Str, |v| v.reads_as()), s, from);
         let mut put = |g: Given| {
             placed(&g.name, match g.from {
                 Origin::Auto(_, r) | Origin::File(_, r) => Some(r),
@@ -576,7 +588,7 @@ impl Session {
             }
             if let Some(l) = self.ask(&format!("var.{}", v.name), &v.description) {
                 let id = hcl::add_source(&format!("<value for var.{}>", v.name), &l);
-                let parsed = if v.ty.is_primitive() { None } else { hcl::parse_expr(id).ok().and_then(|e| crate::eval::eval(&e, &config::Static).ok()) };
+                let parsed = if v.literal { None } else { hcl::parse_expr(id).ok().and_then(|e| crate::eval::eval(&e, &config::Static).ok()) };
                 vars.insert(v.name.clone(), parsed.unwrap_or(Value::str(&l)));
             }
         }
@@ -810,14 +822,17 @@ impl Raw {
     pub fn value(&self, ty: Option<&Type>) -> Result<Value, Diags> {
         match self {
             Raw::Val(v) => Ok(v.clone()),
-            Raw::Text(s, from) => typed_text(ty.unwrap_or(&Type::Dyn), s, from),
+            Raw::Text(s, from) => match ty {
+                Some(ty) => typed_text(ty, s, from),
+                None => Ok(guessed(s, from)),
+            },
         }
     }
 }
 
 /// The values that a set of variables has, by their declared types.
 pub fn declared(raw: &RawVars, decl: &BTreeMap<Str, config::Variable>) -> Result<BTreeMap<Str, Value>, Diags> {
-    decl.values().filter_map(|v| Some((v, raw.get(&v.name)?))).map(|(v, r)| Ok((v.name.clone(), r.value(Some(&v.ty))?))).collect()
+    decl.values().filter_map(|v| Some((v, raw.get(&v.name)?))).map(|(v, r)| Ok((v.name.clone(), r.value(Some(v.reads_as()))?))).collect()
 }
 
 /// The two halves of `-var name=value`.
@@ -840,13 +855,19 @@ fn typed_text(ty: &Type, s: &str, from: &str) -> Result<Value, Diags> {
         return Ok(Value::str(s));
     }
     let id = hcl::add_source(from, s);
-    if !matches!(ty, Type::Dyn) {
-        return crate::eval::eval(&hcl::parse_expr(id)?, &config::Static).map_err(Into::into);
+    // What was typed for a variable is not quoted back in errors.
+    if let Some(src) = hcl::source(id) {
+        src.hidden.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // Without a declared type, anything that reads as a literal collection is
-    // one and all else is text.
+    crate::eval::eval(&hcl::parse_expr(id)?, &config::Static).map_err(Into::into)
+}
+
+/// For a variable nobody declared: anything that reads as a literal collection
+/// is one and all else is text.
+fn guessed(s: &str, from: &str) -> Value {
+    let id = hcl::add_source(from, s);
     let v = hcl::parse_expr(id).ok().and_then(|e| crate::eval::eval(&e, &config::Static).ok());
-    Ok(v.filter(|v| !v.ty.is_primitive()).unwrap_or(Value::str(s)))
+    v.filter(|v| !v.ty.is_primitive()).unwrap_or(Value::str(s))
 }
 
 /// Variable files that a directory's name for them makes load by themselves.

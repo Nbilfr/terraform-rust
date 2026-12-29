@@ -65,7 +65,7 @@ pub struct Run {
     pub vars: BTreeMap<Str, Expr>,
     pub overrides: Vec<Override>,
     /// The module's name for a provider, the test file's, and where.
-    pub providers: Vec<(ProvKey, ProvKey, Range)>,
+    pub providers: Vec<(ProvKey, ProvKey, Range, Range)>,
     pub module: Option<Alternate>,
     pub asserts: Vec<Validation>,
     pub expect: Vec<Expr>,
@@ -324,7 +324,13 @@ impl Loader<'_> {
             return;
         }
         let r = b.header();
+        if !self.local_name(&b.labels[0].0, r) {
+            return;
+        }
         let alias = self.string(&b.body, "alias").map(|a| Str::from(a.as_str()));
+        if let (Some(_), false) = (b.body.attr("alias"), alias.as_deref().is_some_and(crate::hcl::valid_identifier)) {
+            self.diags.push(Diag::error("Invalid provider configuration alias", "An alias must be a valid name. A name must start with a letter or underscore and may contain only letters, digits, underscores, and dashes."));
+        }
         let key: ProvKey = (b.labels[0].0.clone(), alias);
         let mut body = b.body;
         let mock = if &*b.ty == "mock_provider" {
@@ -371,6 +377,7 @@ impl Loader<'_> {
     fn test_file(&mut self, body: Body) -> File {
         let mut f = File::default();
         let mut keep = false;
+        let before = self.diags.len();
         let tests: Vec<&Block> = body.blocks.iter().filter(|b| &*b.ty == "test").collect();
         if let Some(t) = tests.first() {
             for o in &tests[1..] {
@@ -379,6 +386,10 @@ impl Loader<'_> {
             self.only(&t.body, &["parallel", "skip_cleanup"], &[]);
             self.flag(&t.body, "parallel", false);
             keep = self.kept(&t.body, false);
+        }
+        // With a broken `test` block the rest of the file is not looked at.
+        if crate::diag::has_errors(&self.diags[before..]) {
+            return f;
         }
         for a in &body.attrs {
             self.err("Unsupported argument", format!("An argument named {} is not expected here.", go_quote(&a.name)), a.name_r);
@@ -518,11 +529,11 @@ impl Loader<'_> {
 
     fn run_providers(&mut self, a: &Attr, run: &mut Run) {
         let Ek::Object(items) = &a.expr.k else {
-            return self.err("Invalid \"providers\" argument", "A map from provider names to provider configurations is required.", a.expr.r);
+            return self.err("Invalid expression", "A static map expression is required.", a.expr.r);
         };
         for (k, v) in items {
             if let (Some((child, _)), Some((own, _))) = (self.provider(k, "providers"), self.provider(v, "providers")) {
-                run.providers.push((child, own, k.r));
+                run.providers.push((child, own, k.r, v.r));
             }
         }
     }
@@ -565,8 +576,8 @@ impl Loader<'_> {
         };
         let range = a.name_r.to(a.expr.r);
         let source = self.string(&b.body, "source")?;
-        if !is_local(&source) && crate::modules::registry_address(source.split("//").next().unwrap_or("")).is_none() {
-            self.err("Invalid module source address", "Only local or registry module sources are currently supported from within test run blocks.", range);
+        if let Some(d) = crate::modules::test_source(&source, version.is_some()) {
+            self.diags.push(d.at(range));
             return None;
         }
         Some(Alternate { source, version, range })

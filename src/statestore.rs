@@ -567,6 +567,11 @@ fn start(addr: &ProviderAddr, exe: Option<&Path>, kind: &str, at: Option<Range>)
         return Err(placed(Diag::error("State store not implemented by the provider", format!("State store {} is not implemented by provider {} ({}){suggestion}", go_quote(kind), addr.name, go_quote(&addr.to_string())))));
     };
     let schema = Block::decode_schema(schema.bytes()).map_err(|m| Diags::from(Diag::error("Failed to load plugin schemas", m)))?;
+    // The nested provider block takes this name.
+    let taken = if schema.attrs.contains_key("provider") { Some("argument") } else { schema.blocks.contains_key("provider").then_some("block") };
+    if let Some(what) = taken {
+        return Err(Diag::error(format!("Protected {what} name \"provider\" in state store schema"), "Schemas for state stores cannot contain attributes or blocks called \"provider\", to avoid confusion with the provider block nested inside the state_store block. This is a bug in the provider used for state storage, which should be reported in the provider's own issue tracker.").into());
+    }
     Ok((provider, Arc::new(schema)))
 }
 
@@ -705,6 +710,18 @@ fn unlocked(addr: &ProviderAddr) -> Diags {
     Diag::error("Inconsistent dependency lock file", format!("The provider dependency used for state storage is missing from the lock file despite being present in the current configuration:\n  - provider {addr}: required by this configuration but no version is selected\n\nTo make the initial dependency selections that will initialize the dependency lock file, run:\n  terraform init")).into()
 }
 
+/// The locked version of a store's provider is not one the configuration allows.
+fn outdated(addr: &ProviderAddr, needed: &str, lock: &registry::Lock) -> Diags {
+    let chosen = &lock.version;
+    let (what, advice) = if needed != lock.constraints {
+        (format!("locked version selection {chosen} doesn't match the updated version constraints {}", go_quote(needed)), "To update the locked dependency selections to match a changed configuration, run:\n  terraform init -upgrade")
+    } else {
+        // The version is printed where the constraints are meant, and the other way round.
+        (format!("version constraints {} don't match the locked version selection {needed}", go_quote(&chosen.to_string())), "To make the initial dependency selections that will initialize the dependency lock file, run:\n  terraform init")
+    };
+    Diag::error("Inconsistent dependency lock file", format!("The provider dependency used for state storage recorded in the lock file is inconsistent with the current configuration:\n  - provider {addr}: {what}\n\n{advice}")).into()
+}
+
 /// The configuration no longer names the store the last `init` recorded.
 pub fn left(old: &Saved, cfg: &Config) -> Diags {
     match cfg.modules[0].backend.as_ref() {
@@ -720,8 +737,13 @@ pub fn backend(s: &Session, cfg: &Config, vars: &BTreeMap<Str, Value>) -> Result
     let want = wanted(cfg)?;
     let has_backend = s.saved_backend().map(|b| b.0);
     if let Some(w) = &want {
-        if supply_mode(&w.addr) == "managed_by_terraform" && registry::read_locks(Path::new("."))?.get(&w.addr).is_none() {
-            return Err(unlocked(&w.addr));
+        if supply_mode(&w.addr) == "managed_by_terraform" {
+            let locks = registry::read_locks(Path::new("."))?;
+            let lock = locks.get(&w.addr).ok_or_else(|| unlocked(&w.addr))?;
+            let needed = cfg.requirements().remove(&w.addr).unwrap_or_default();
+            if !needed.allows(&lock.version) {
+                return Err(outdated(&w.addr, &needed.to_string(), lock));
+            }
         }
     }
     let (w, old) = match (want, old) {

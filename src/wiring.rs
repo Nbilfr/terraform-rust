@@ -1,6 +1,7 @@
 //! Checks how provider configurations travel between modules.
 
-use crate::config::{Call, Config, Module, ProviderConf, ProviderKey};
+use crate::config::{Call, Config, Module, Passed, ProviderConf, ProviderKey};
+use crate::suite::{File, Run};
 use crate::core::place;
 use crate::diag::{Diag, Diags};
 use crate::hcl::Range;
@@ -32,6 +33,128 @@ pub fn providers(cfg: &Config, diags: &mut Diags) {
     module(cfg, 0, None, None, diags);
 }
 
+/// What provider configurations in test files have to agree with: the root
+/// module for runs of it, and the module under test for the others.
+pub fn tests(cfg: &Config, files: &[File], others: &BTreeMap<(String, Str), Config>) -> Diags {
+    const MISMATCH: &str = "Provider type mismatch";
+    let mut out = Diags::new();
+    let root = &cfg.modules[0];
+    // What each local name of a module stands for.
+    let names = |m: &Module| {
+        let mut all: BTreeMap<Str, ProviderAddr> = m.required.iter().map(|(n, r)| (n.clone(), r.0.clone())).collect();
+        for k in m.providers.keys() {
+            all.entry(k.0.clone()).or_insert_with(|| default_addr(&k.0));
+        }
+        all
+    };
+    let known = names(root);
+    for f in files {
+        // The type each name in the file stands for, from how runs use it.
+        let mut types: BTreeMap<Str, ProviderAddr> = BTreeMap::new();
+        let mut given: Vec<Vec<(ProviderAddr, ProviderAddr)>> = Vec::new();
+        for r in &f.runs {
+            let theirs = match &r.module {
+                Some(_) => others.get(&(f.name.clone(), r.name.clone())).map(|c| names(&c.modules[0])).unwrap_or_default(),
+                None => known.clone(),
+            };
+            let mut pairs = Vec::new();
+            for (child, parent, _, _) in &r.providers {
+                let c = theirs.get(&child.0).cloned().unwrap_or_else(|| default_addr(&child.0));
+                let p = types.get(&parent.0).cloned().unwrap_or_else(|| {
+                    if f.providers.keys().any(|k| k.0 == parent.0) {
+                        types.insert(parent.0.clone(), c.clone());
+                    }
+                    c.clone()
+                });
+                pairs.push((p, c));
+            }
+            if r.providers.is_empty() {
+                for (n, a) in &theirs {
+                    if f.providers.keys().any(|k| k.0 == *n) {
+                        types.entry(n.clone()).or_insert_with(|| a.clone());
+                    }
+                }
+            }
+            given.push(pairs);
+        }
+        let type_of = |n: &Str| types.get(n).cloned().unwrap_or_else(|| default_addr(n));
+        let file = &f.name;
+        for (r, pairs) in f.runs.iter().zip(given) {
+            if r.module.is_some() {
+                if let Some(alt) = others.get(&(f.name.clone(), r.name.clone())) {
+                    under_test(cfg, alt, f, r, &type_of, &mut out);
+                }
+                continue;
+            }
+            if !r.providers.is_empty() {
+                for ((child, parent, _, at), (p, c)) in r.providers.iter().zip(pairs) {
+                    if p != c {
+                        let (a, b) = (go_quote(&parent.0), go_quote(&child.0));
+                        out.push(Diag::error(MISMATCH, format!("The local name {a} in {file} represents provider {}, but {b} in the root module represents {}.\n\nThis means the provider definition for {a} within {file}, or other provider definitions with the same name, have been referenced by multiple run blocks and assigned to different provider types.", go_quote(&p.to_string()), go_quote(&c.to_string()))).at(*at));
+                    }
+                }
+                continue;
+            }
+            let clash = |out: &mut Diags, k: &(Str, Option<Str>), mine: &str, theirs: &ProviderAddr, tail: &str| {
+                let Some(p) = f.providers.get(k) else { return };
+                let t = type_of(&k.0);
+                if t != *theirs {
+                    let a = go_quote(&key_text(k));
+                    out.push(Diag::error(MISMATCH, format!("The provider {a} in {file} represents provider {}, but {} in the root module represents {}.\n\nThis means the provider definition for {a} within {file}{tail} been referenced by multiple run blocks and assigned to different provider types.", go_quote(&t.to_string()), go_quote(mine), go_quote(&theirs.to_string()))).at(p.range));
+                }
+            };
+            for (name, (addr, _)) in &root.required {
+                clash(&mut out, &(name.clone(), None), name, addr, ", or other provider definitions with the same name, have");
+                for (n, a, _) in root.expects.iter().filter(|x| x.0 == *name) {
+                    let k = (n.clone(), a.clone());
+                    clash(&mut out, &k, &key_text(&k), addr, ", or other provider definitions with the same name, have");
+                }
+            }
+            for k in root.providers.keys() {
+                let theirs = known.get(&k.0).cloned().unwrap_or_else(|| default_addr(&k.0));
+                clash(&mut out, k, &key_text(k), &theirs, " has");
+            }
+        }
+    }
+    out
+}
+
+/// A run that tests another module passes the file's providers to it, as a
+/// module block would.
+fn under_test(cfg: &Config, alt: &Config, f: &File, r: &Run, type_of: &dyn Fn(&Str) -> ProviderAddr, out: &mut Diags) {
+    let Some(source) = &r.module else { return };
+    let (root, m) = (&cfg.modules[0], &alt.modules[0]);
+    let mut passed: Vec<Passed> = r.providers.iter().map(|(child, parent, at, to)| Passed { child: child.clone(), child_r: *at, parent: parent.clone(), parent_r: *to }).collect();
+    if passed.is_empty() {
+        let mut add = |k: ProviderKey, child_r: Range| {
+            if let Some(p) = f.providers.get(&k) {
+                passed.retain(|x| x.child != k);
+                passed.push(Passed { child: k.clone(), child_r, parent: k, parent_r: p.range });
+            }
+        };
+        for name in m.required.keys() {
+            let at = m.required_r.get(name).copied().unwrap_or(source.range);
+            add((name.clone(), None), at);
+            for (n, a, _) in m.expects.iter().filter(|x| x.0 == *name) {
+                add((n.clone(), a.clone()), at);
+            }
+        }
+        for (k, p) in &m.providers {
+            add(k.clone(), p.range);
+        }
+    }
+    let call = Call {
+        source: source.source.clone(), source_r: source.range, version: None, version_r: source.range, dynamic: (None, None), child: 0, stray: Vec::new(),
+        provider_keys: Default::default(), args: Vec::new(), count: None, for_each: None, depends_on: Vec::new(), hush: false,
+        providers: passed.iter().map(|p| (p.child.clone(), p.parent.clone())).collect(), passed, range: source.range,
+    };
+    let theirs = |child: &ProviderKey, parent: &ProviderKey| root.required.get(key_text(child).as_str()).map_or_else(|| type_of(&parent.0), |r| r.0.clone());
+    let mut found = Diags::new();
+    metas(m, &mut found);
+    own(alt, 0, Some(&call), None, false, &theirs, &mut found);
+    out.extend(found);
+}
+
 fn metas(m: &Module, diags: &mut Diags) {
     let mut seen: BTreeMap<ProviderAddr, &(Str, crate::hcl::Body, Range)> = BTreeMap::new();
     for x in &m.metas {
@@ -49,8 +172,17 @@ fn module(cfg: &Config, i: usize, call: Option<&Call>, legacy: Option<Range>, di
         let at = c.count.as_ref().or(c.for_each.as_ref()).or(c.depends_on.first()).map(|e| e.r);
         module(cfg, c.child, Some(c), at.or(legacy), diags);
     }
-    let name_of = |i: usize| if i == 0 { "the root module".to_string() } else { cfg.modules[i].path_str() };
-    let (me, parent) = (name_of(i), name_of(m.parent.unwrap_or(0)));
+    let up = &cfg.modules[m.parent.unwrap_or(0)];
+    // A requirement of the caller under the child's name decides first.
+    let theirs = |child: &ProviderKey, parent: &ProviderKey| up.required.get(key_text(child).as_str()).map_or_else(|| up.provider_addr(&parent.0), |r| r.0.clone());
+    own(cfg, i, call, legacy, i == 0, &theirs, diags);
+}
+
+/// The checks of one module by itself.
+fn own(cfg: &Config, i: usize, call: Option<&Call>, legacy: Option<Range>, root: bool, theirs_of: &dyn Fn(&ProviderKey, &ProviderKey) -> ProviderAddr, diags: &mut Diags) {
+    let m = &cfg.modules[i];
+    let name_of = |i: usize| if i == 0 && root { "the root module".to_string() } else { cfg.modules[i].path_str() };
+    let (me, parent) = (name_of(i), m.parent.map_or("the root module".to_string(), |p| name_of(p)));
     let configured = |k: &ProviderKey| m.providers.get(k).is_some_and(|p| !is_empty(p));
     requirements(m, diags);
     for p in m.calls.values().flat_map(|c| &c.passed).filter(|p| p.parent.1.is_none()) {
@@ -66,7 +198,6 @@ fn module(cfg: &Config, i: usize, call: Option<&Call>, legacy: Option<Range>, di
         }
     }
     let Some(call) = call else { return };
-    let up = &cfg.modules[m.parent.unwrap_or(0)];
     if let (Some(at), true) = (legacy, m.providers.values().any(|p| !is_empty(p))) {
         diags.push(Diag::error("Module is incompatible with count, for_each, and depends_on", format!("The module at {me} is a legacy module which contains its own local provider configurations, and so calls to it may not use the count, for_each, or depends_on arguments.\n\nIf you also control the module {}, consider updating this module to instead expect provider configurations to be passed by its caller.", go_quote(&call.source))).at(at));
     }
@@ -94,7 +225,7 @@ fn module(cfg: &Config, i: usize, call: Option<&Call>, legacy: Option<Range>, di
             };
             diags.push(d.at(p.child_r));
         }
-        let theirs = up.provider_addr(&p.parent.0);
+        let theirs = theirs_of(&p.child, &p.parent);
         if addr == theirs {
             continue;
         }

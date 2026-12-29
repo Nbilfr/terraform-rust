@@ -30,6 +30,7 @@ pub struct Loader<'a> {
     pub over: bool,
     /// Where the current override file configures state storage.
     storage: (Option<Range>, Option<Range>),
+    storage_store: Option<Range>,
     /// Where providers were first required.
     required_at: Option<Range>,
     /// Whether an override file replaced the version requirements already.
@@ -41,7 +42,6 @@ pub struct Loader<'a> {
 struct Given {
     before: bool,
     prevent: bool,
-    destroy: bool,
 }
 
 /// Names files the way Terraform does: relative to the working directory.
@@ -87,7 +87,7 @@ fn similar<'n>(got: &str, known: impl IntoIterator<Item = &'n &'n str>) -> Optio
 
 impl<'a> Loader<'a> {
     pub fn new(m: Module, diags: &'a mut Diags) -> Loader<'a> {
-        Loader { m, diags, over: false, storage: (None, None), required_at: None, versions_replaced: false }
+        Loader { m, diags, over: false, storage: (None, None), storage_store: None, required_at: None, versions_replaced: false }
     }
 }
 
@@ -115,6 +115,7 @@ impl Loader<'_> {
     pub fn file(&mut self, path: &Path) {
         let Some(body) = self.read(path) else { return };
         self.storage = (None, None);
+        self.storage_store = None;
         self.versions_replaced = false;
         self.only(&body, &[], &["terraform", "required_providers", "provider", "variable", "locals", "output", "module", "resource", "data", "ephemeral", "action", "moved", "removed", "import", "check"]);
         // Data sources within checks give way to those outside.
@@ -182,7 +183,8 @@ impl Loader<'_> {
                 _ => continue,
             };
             let _ = l;
-            self.err(&what, BAD_NAME, *r);
+            // A list block is blamed as a whole.
+            self.err(&what, BAD_NAME, if &*b.ty == "list" { b.header() } else { *r });
         }
         true
     }
@@ -357,7 +359,7 @@ impl Loader<'_> {
         out
     }
 
-    fn local_name(&mut self, name: &str, r: Range) -> bool {
+    pub(crate) fn local_name(&mut self, name: &str, r: Range) -> bool {
         let d = match provider_part(name) {
             Ok(n) if n == name => return true,
             Ok(n) => format!("Provider names must be normalized. Replace {} with {} to fix this error.", go_quote(name), go_quote(&n)),
@@ -622,6 +624,11 @@ impl Loader<'_> {
             return self.err("Duplicate 'state_store' configuration block", format!("A module may have only one 'state_store' configuration block. The state_store was previously configured at {at}."), r);
         }
         if self.over {
+            if let Some(at) = self.storage_store {
+                let at = place(at);
+                return self.err("Duplicate state storage configuration", format!("Each override file may have only one state storage configuration. A state storage was previously configured at {at}."), r);
+            }
+            self.storage_store = Some(r);
             (self.m.backend, self.m.cloud) = (None, None);
         }
         self.m.state_store = Some(c);
@@ -754,7 +761,7 @@ impl Loader<'_> {
         for a in &c.body.attrs {
             self.literal(&a.expr);
         }
-        if !self.local_name(&name, r) {
+        if !self.local_name(&name, r) || self.over {
             return;
         }
         if let Some((_, _, at)) = self.m.metas.iter().find(|x| x.0 == name) {
@@ -818,6 +825,8 @@ impl Loader<'_> {
         if matches!(&*name, "source" | "version" | "count" | "for_each" | "depends_on" | "providers" | "ignore_nested_deprecations" | "_" | "lifecycle" | "locals" | "provider") {
             self.err("Invalid variable name", format!("The variable name {} is reserved due to its special meaning inside module blocks.", go_quote(&name)), b.labels[0].1);
         }
+        // Without a type, or with a primitive one, text is taken literally.
+        let literal = b.body.attr("type").map(|a| !matches!(word(&a.expr).as_deref(), Some("list" | "map")) && (is_quoted(&a.expr) || matches!(word(&a.expr).as_deref(), Some("string" | "number" | "bool"))));
         let given_ty = b.body.attr("type").map(|a| self.variable_type(&a.expr));
         let nullable = b.body.attr("nullable").map(|_| self.flag(&b.body, "nullable", false));
         let mut given = None;
@@ -865,7 +874,7 @@ impl Loader<'_> {
             }
             let (ty, defaults) = given_ty.unwrap_or((Type::Dyn, Defaults::default()));
             let v = Variable {
-                name: name.clone(), ty, defaults, default: given, sensitive: flags[0], ephemeral: flags[1], constant: flags[2], deprecated,
+                name: name.clone(), ty, literal: literal.unwrap_or(true), defaults, default: given, sensitive: flags[0], ephemeral: flags[1], constant: flags[2], deprecated,
                 nullable: nullable.unwrap_or(true), description: description.unwrap_or_default(), validations, range: r,
             };
             self.m.vars.insert(name, v);
@@ -879,8 +888,8 @@ impl Loader<'_> {
         v.ephemeral = if set("ephemeral") { flags[1] } else { v.ephemeral };
         v.constant = if set("const") { flags[2] } else { v.constant };
         v.nullable = nullable.unwrap_or(v.nullable);
+        v.literal = literal.unwrap_or(v.literal);
         v.description = description.unwrap_or(v.description);
-        v.deprecated = deprecated.or(v.deprecated);
         let told = match (given_ty.is_some(), given.is_some()) {
             (true, false) => "Overriding this variable's type constraint has made its default value invalid",
             (false, true) => "The overridden default value for this variable is not compatible with the variable's type constraint",
@@ -926,8 +935,8 @@ impl Loader<'_> {
             o.sensitive = if set("sensitive") { sensitive } else { o.sensitive };
             o.ephemeral = if set("ephemeral") { ephemeral } else { o.ephemeral };
             o.ty = ty.or(o.ty.take());
-            o.deprecated = deprecated.or(o.deprecated.take());
-            if let Some(d) = description {
+            // Neither a deprecation nor an empty description is taken over.
+            if let Some(d) = description.filter(|d| !d.is_empty()) {
                 o.description = d;
             }
             return self.no_deps(&depends_on);
@@ -1092,7 +1101,8 @@ impl Loader<'_> {
                 let at = place(old.range);
                 self.err(&format!("Duplicate {word} {} configuration", go_quote(&ty)), format!("A {ty} {noun} named {} was already declared at {at}. Resource names must be unique per type in each module.", go_quote(&name)), r);
             }
-            (None, true) if mode == Mode::Ephemeral => {}
+            // Overrides of ephemeral resources are dropped without a word.
+            (_, true) if mode == Mode::Ephemeral => {}
             (None, true) => {
                 let block = if mode == Mode::Managed { "resource" } else { word };
                 self.err(&format!("Missing {noun} to override"), format!("There is no {ty} {noun} named {}. An override file can only override a {block} block defined in a primary configuration file.", go_quote(&name)), r);
@@ -1111,16 +1121,10 @@ impl Loader<'_> {
                     old.prevent_destroy = res.prevent_destroy;
                     old.prevent_if = res.prevent_if;
                 }
-                if given.destroy {
-                    old.forget = res.forget;
-                }
                 if !res.ignore.is_empty() {
                     old.ignore = res.ignore;
                 }
                 old.ignore_all |= res.ignore_all;
-                if !res.triggered_by.is_empty() {
-                    old.triggered_by = res.triggered_by;
-                }
                 if !res.provisioners.is_empty() {
                     old.provisioners = res.provisioners;
                 }
@@ -1129,8 +1133,7 @@ impl Loader<'_> {
                 }
                 let mut whole = std::mem::replace(old, Resource::bare(r));
                 self.connect(&mut whole);
-                let old = if mode == Mode::Ephemeral { self.m.ephemerals.get_mut(&key) } else { self.m.resources.get_mut(&rkey) };
-                if let Some(o) = old {
+                if let Some(o) = self.m.resources.get_mut(&rkey) {
                     *o = whole;
                 }
                 self.no_deps(&res.depends_on);
@@ -1187,7 +1190,7 @@ impl Loader<'_> {
             self.ignored(&a.expr, res);
         }
         let set = |n: &str| b.attr(n).is_some();
-        Given { before: set("create_before_destroy"), prevent: set("prevent_destroy"), destroy: set("destroy") }
+        Given { before: set("create_before_destroy"), prevent: set("prevent_destroy") }
     }
 
     fn ignored(&mut self, e: &Expr, res: &mut Resource) {
@@ -1251,16 +1254,16 @@ impl Loader<'_> {
     /// While something is destroyed, nothing else can be relied on.
     fn only_self(&mut self, b: &Body) {
         for a in &b.attrs {
-            let mut bad = false;
+            let mut bad = 0;
             a.expr.refs(&mut |root, steps, _| {
-                bad |= !match &**root {
+                bad += !match &**root {
                     "self" | "path" | "terraform" => true,
                     "count" => is_part(steps, "index"),
                     "each" => is_part(steps, "key"),
                     _ => false,
-                };
+                } as usize;
             });
-            if bad {
+            for _ in 0..bad {
                 self.err("Invalid reference from destroy provisioner", "Destroy-time provisioners and their connection configurations may only reference attributes of the related resource, via 'self', 'count.index', or 'each.key'.\n\nReferences to other resources during the destroy phase can cause dependency cycles and interact poorly with create_before_destroy.", a.expr.r);
             }
         }
@@ -1424,8 +1427,9 @@ impl Loader<'_> {
         for extra in b.body.blocks.iter().filter(|b| &*b.ty == "config").skip(1) {
             self.err("Duplicate config block", "A list block must contain only one nested \"config\" block.", extra.header());
         }
-        if self.m.lists.iter().any(|l| l.ty == ty && l.name == name) {
-            return self.err("Duplicate \"list\" block names", format!("This query file already has a list block named {ty}.{name} defined."), r);
+        if let Some(old) = self.m.lists.iter().find(|l| l.ty == ty && l.name == name) {
+            let at = place(old.res.range);
+            return self.err("Duplicate \"list\" block names", format!("This query file already has a list block named {ty}.{name} defined at {at}."), r);
         }
         let (limit, include) = (get("limit"), get("include_resource"));
         res.body = Body { attrs: Vec::new(), ..b.body };
@@ -1600,7 +1604,7 @@ impl Loader<'_> {
             }
         }
         self.connect(&mut res);
-        if let Some((from, _)) = from {
+        if let (Some((from, _)), false) = (from, self.over) {
             self.m.removed.push(Removed { from: from.to_string(), destroy, provisioners: res.provisioners, range: r });
         }
     }
