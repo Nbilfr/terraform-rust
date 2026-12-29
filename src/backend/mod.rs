@@ -177,8 +177,8 @@ impl LockInfo {
         Ok(LockInfo {
             id: crate::funcs::uuid4()?,
             op: op.into(),
-            who: format!("{}@{}", env(&["USERNAME", "USER"]), env(&["COMPUTERNAME", "HOSTNAME"])),
-            created: crate::funcs::rfc3339(crate::funcs::now()),
+            who: format!("{}@{}", crate::state::account(), env(&["COMPUTERNAME", "HOSTNAME"])),
+            created: crate::state::precise_now(),
         })
     }
 
@@ -199,7 +199,7 @@ pub fn locked(why: impl std::fmt::Display, holder: Option<&str>, id: Option<&str
     let j = holder.and_then(|t| Json::parse(t).ok());
     let Some(j) = j else { return format!("{why} (the state is locked, but details of the lock are not available)") };
     let g = |k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
-    format!("{why}\nLock Info:\n  ID:        {}\n  Path:      {}\n  Operation: {}\n  Who:       {}\n  Version:   {}\n  Created:   {}\n  Info:      {}\n", id.map_or(g("ID"), String::from), g("Path"), g("Operation"), g("Who"), g("Version"), g("Created"), g("Info"))
+    format!("{why}\nLock Info:\n  ID:        {}\n  Path:      {}\n  Operation: {}\n  Who:       {}\n  Version:   {}\n  Created:   {}\n  Info:      {}\n", id.map_or(g("ID"), String::from), g("Path"), g("Operation"), g("Who"), g("Version"), crate::state::spelled(&g("Created")), g("Info"))
 }
 
 /// Checks that the lock found is the one about to be released.

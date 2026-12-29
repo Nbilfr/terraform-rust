@@ -687,6 +687,36 @@ pub fn read_file(p: &Path) -> Result<Option<State>, String> {
     }
 }
 
+/// The user as the operating system names accounts: with the domain on
+/// Windows.
+pub(crate) fn account() -> String {
+    let user = ["USERNAME", "USER"].iter().find_map(|k| std::env::var(k).ok()).unwrap_or_default();
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if cfg!(windows) => format!("{domain}\\{user}"),
+        _ => user,
+    }
+}
+
+/// The current time with as much of a fraction as the clock gives.
+pub(crate) fn precise_now() -> String {
+    let whole = crate::funcs::rfc3339(crate::funcs::now());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let fraction = format!("{nanos:09}");
+    let fraction = fraction.trim_end_matches('0');
+    match whole.strip_suffix('Z') {
+        Some(head) if !fraction.is_empty() => format!("{head}.{fraction}Z"),
+        _ => whole,
+    }
+}
+
+/// A stored time as a lock report words it.
+pub(crate) fn spelled(stamp: &str) -> String {
+    match stamp.strip_suffix('Z').and_then(|s| s.split_once('T')) {
+        Some((date, time)) => format!("{date} {time} +0000 UTC"),
+        None => stamp.to_string(),
+    }
+}
+
 impl Store {
     pub fn open(path: &Path, backup: Option<PathBuf>, lock: Option<(&str, std::time::Duration)>) -> Result<Store, String> {
         let mut s = Store { path: path.into(), backup, file: None, lock_info: None, base: State::default(), backed_up: false, fresh: false, orig: None, ahead: 0 };
@@ -709,7 +739,7 @@ impl Store {
             }
             None => read_file(path)?.unwrap_or_default(),
         };
-        s.fresh = s.base.lineage.is_empty();
+        s.fresh = s.base.absent();
         s.orig = Some(s.base.clone());
         Ok(s)
     }
@@ -725,7 +755,7 @@ impl Store {
             if start.elapsed() >= wait {
                 let who = fs::read_to_string(&info).ok().and_then(|t| Json::parse(&t).ok()).map_or(String::new(), |j| {
                     let g = |k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
-                    format!("\nLock Info:\n  ID:        {}\n  Path:      {}\n  Operation: {}\n  Who:       {}\n  Version:   {}\n  Created:   {}\n  Info:      {}\n", g("ID"), g("Path"), g("Operation"), g("Who"), g("Version"), g("Created"), g("Info"))
+                    format!("\nLock Info:\n  ID:        {}\n  Path:      {}\n  Operation: {}\n  Who:       {}\n  Version:   {}\n  Created:   {}\n  Info:      {}\n", g("ID"), g("Path"), g("Operation"), g("Who"), g("Version"), spelled(&g("Created")), g("Info"))
                 });
                 let why = if matches!(e, fs::TryLockError::WouldBlock) { "resource temporarily unavailable".to_string() } else { e.to_string() };
                 return Err(format!("{why}{who}"));
@@ -735,8 +765,8 @@ impl Store {
         let env = |k: &[&str]| k.iter().find_map(|k| std::env::var(k).ok()).unwrap_or_default();
         let j = obj(vec![
             ("ID", Json::str(crate::funcs::uuid4()?)), ("Operation", Json::str(op)), ("Info", Json::str("")),
-            ("Who", Json::str(format!("{}@{}", env(&["USERNAME", "USER"]), env(&["COMPUTERNAME", "HOSTNAME"])))),
-            ("Version", Json::str(VERSION)), ("Created", Json::str(crate::funcs::rfc3339(crate::funcs::now()))),
+            ("Who", Json::str(format!("{}@{}", account(), env(&["COMPUTERNAME", "HOSTNAME"])))),
+            ("Version", Json::str(VERSION)), ("Created", Json::str(precise_now())),
             ("Path", Json::str(self.path.display().to_string())),
         ]);
         let _ = fs::write(&info, j.compact());
@@ -763,7 +793,7 @@ impl Store {
         let io = |e: std::io::Error| format!("Error saving state: {e}");
         // The backup holds what was in the file, which `base` may no longer match.
         if !self.backed_up {
-            if let (Some(b), Some(o)) = (&self.backup, self.orig.as_ref().filter(|o| !o.lineage.is_empty())) {
+            if let (Some(b), Some(o)) = (&self.backup, self.orig.as_ref().filter(|o| !o.absent())) {
                 crate::registry::write_atomic(b, encode(o)?.as_bytes()).map_err(io)?;
             }
         }
@@ -797,7 +827,7 @@ impl Store {
         }
         // A state that began empty is read back once after its first write, so
         // nothing that leaves that one object unchanged counts again.
-        if count == 1 && self.orig.as_ref().is_some_and(|o| o.lineage.is_empty()) && s.resources.len() <= 1 {
+        if count == 1 && self.orig.as_ref().is_some_and(|o| o.absent()) && s.resources.len() <= 1 {
             self.orig = Some(s.clone());
         }
         self.base = s;
