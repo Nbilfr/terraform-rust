@@ -165,6 +165,9 @@ pub fn save(path: &Path, core: &Core, outputs: &[OutputChange]) -> Result<(), St
 
 /// Why something is not a plan.
 pub fn refusal(path: &Path) -> String {
+    if std::fs::read(path).is_ok_and(|d| d.starts_with(b"tfplan")) {
+        return "the given plan file was created by an earlier version of Terraform; plan files cannot be shared between different Terraform versions".into();
+    }
     let cloud = if path.is_dir() {
         format!("read {}: {}", path.display(), if cfg!(windows) { "Incorrect function." } else { "is a directory" })
     } else {
@@ -180,6 +183,9 @@ pub fn refusal(path: &Path) -> String {
 /// Reads a saved plan, or `None` if the file is something else.
 pub fn open(path: &Path) -> Result<Option<Saved>, String> {
     let data = std::fs::read(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if data.starts_with(b"tfplan") {
+        return Err(refusal(path));
+    }
     if data.starts_with(b"PK") {
         return Err("This plan file was written by the original Terraform. Create a new plan with this program and apply that instead.".into());
     }

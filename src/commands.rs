@@ -417,6 +417,9 @@ fn show(s: &Session, a: &Args) -> Result<i32, Diags> {
             let why = if cfg!(windows) { "Incorrect function." } else { "is a directory" };
             return Err(unreadable(format!("Error reading {p} as a statefile: Failed to read state file: The state file could not be read: read {p}: {why}"), crate::planfile::refusal(Path::new(p))).into());
         }
+        if std::fs::read(p).is_ok_and(|d| d.starts_with(b"tfplan")) {
+            return Err(Diag::error("Couldn't show local plan", format!("Plan read error: {}", crate::planfile::refusal(Path::new(p)))).into());
+        }
         let plan = crate::planfile::open(Path::new(p)).map_err(|e| {
             let e = e.split(" (os error").next().unwrap_or(&e).to_string();
             if Path::new(p).exists() { unreadable("the file is not a state snapshot".into(), e) } else { unreadable(format!("Error loading statefile: {e}"), format!("couldn't load the provided path as either a local plan file ({e}) or a saved cloud plan ({e})")) }
@@ -437,7 +440,8 @@ fn show(s: &Session, a: &Args) -> Result<i32, Diags> {
             }
             return Ok(0);
         }
-        state = Some(crate::state::read_file(Path::new(p)).map_err(|e| unreadable(format!("Error reading {p} as a statefile: {e}"), crate::planfile::refusal(Path::new(p))))?.unwrap_or_default());
+        let failed = |e: String| unreadable(format!("Error reading {p} as a statefile: {e}"), crate::planfile::refusal(Path::new(p)));
+        state = Some(crate::state::read_file(Path::new(p)).map_err(failed)?.ok_or_else(|| failed("no state".into()))?);
     }
     let st = match state {
         Some(s) => s,
