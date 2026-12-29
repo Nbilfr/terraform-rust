@@ -850,7 +850,7 @@ impl<'a> Ev<'a> {
             }
             let value = self.root_input(name);
             let planned = plan.inputs.get(name);
-            if !v.ephemeral && planned.is_some_and(|p| crate::apply::mismatch(&p.unmark_deep(), &value.unmark_deep(), &mut Vec::new()).is_some()) {
+            if !v.ephemeral && planned.is_some_and(|p| !crate::objchange::values_compatible(&p.unmark_deep(), &value.unmark_deep())) {
                 self.report(Diag::error("Inconsistent value for input variable during apply", format!("The value for non-ephemeral input variable {} was set to a different value during apply than was set during plan. Only ephemeral input variables can change between the plan and apply phases.", go_quote(name))).at(v.decl));
                 continue;
             }

@@ -672,7 +672,7 @@ impl Value {
     }
 }
 
-fn mismatch(have: &Type, want: &Type) -> String {
+pub(crate) fn mismatch(have: &Type, want: &Type) -> String {
     let (h, w) = (have.friendly(), want.friendly());
     let shape = matches!((have, want), (Type::Tuple(_), Type::Map(_)) | (Type::Object(_), Type::List(_) | Type::Set(_)));
     if h == w || shape { format!("{w} required") } else { format!("{w} required, but have {h}") }

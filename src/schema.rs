@@ -79,6 +79,21 @@ fn attrs_type(attrs: &BTreeMap<Str, Attr>) -> BTreeMap<Str, Type> {
 }
 
 impl Attr {
+    /// The type a configured value is read as: within a nested type, only the
+    /// required attributes have to be written.
+    pub fn constraint(&self) -> Type {
+        let Some(n) = &self.nested else { return self.ty.clone() };
+        let attrs = n.attrs.iter().map(|(k, a)| (k.clone(), a.constraint())).collect();
+        let optional = n.attrs.iter().filter(|(_, a)| !a.required).map(|(k, _)| k.clone()).collect();
+        let obj = Type::object_with(attrs, optional);
+        match n.nesting {
+            Nesting::Single | Nesting::Group => obj,
+            Nesting::List => Type::list(obj),
+            Nesting::Set => Type::set(obj),
+            Nesting::Map => Type::map(obj),
+        }
+    }
+
     fn decode(msg: &[u8]) -> Result<(Str, Attr), String> {
         let mut name: Str = "".into();
         let mut a = Attr { ty: Type::Dyn, nested: None, required: false, optional: false, computed: false, sensitive: false, write_only: false, deprecated: None };

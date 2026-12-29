@@ -44,7 +44,7 @@ fn shape(body: &Body, s: &Block, header: Range, scope: &dyn Scope, vars: &Vars) 
     for a in &body.attrs {
         if let Some(sa) = s.attrs.get(&a.name) {
             match eval::eval_with(&a.expr, scope, vars.clone()) {
-                Ok(v) => match v.convert(&sa.ty) {
+                Ok(v) => match v.convert(&sa.constraint()) {
                     Ok(v) => {
                         let v = scope.passed(v, &a.expr);
                         out.insert(a.name.clone(), v);

@@ -203,57 +203,6 @@ fn ordering(core: &Core, ops: &[Op], changes: &BTreeMap<(Addr, Option<String>), 
     deps
 }
 
-/// Describes where a result breaks the promises made while planning.
-pub fn mismatch(want: &Value, got: &Value, path: &mut VPath) -> Option<String> {
-    if !want.is_known() {
-        return None;
-    }
-    let at = |p: &VPath| p.iter().fold(String::new(), |s, p| match p {
-        PStep::Attr(n) => format!("{s}.{n}"),
-        PStep::Index(k) => format!("{s}[{}]", k.as_str().map_or_else(|| k.to_plain_json().compact(), go_quote)),
-    });
-    if want.is_null() || got.is_null() || !got.is_known() {
-        if want.is_null() && got.is_null() {
-            return None;
-        }
-        let why = if want.is_null() { "was null, but now has a value" } else if got.is_null() { "was present, but now absent" } else { "was known, but now unknown" };
-        return Some(format!("{}: {why}", at(path)));
-    }
-    if let (Some(w), Some(g)) = (want.entries(), got.entries()) {
-        for (k, v) in w {
-            path.push(PStep::Attr(k.clone()));
-            let r = match g.get(k) {
-                Some(x) => mismatch(v, x, path),
-                None => Some(format!("{}: was present, but now absent", at(path))),
-            };
-            path.pop();
-            if r.is_some() {
-                return r;
-            }
-        }
-        let extra = g.keys().find(|k| !w.contains_key(*k))?;
-        return Some(format!("{}: new element {} has appeared", at(path), go_quote(extra)));
-    }
-    match (&want.ty, want.is_known()) {
-        (Type::List(_) | Type::Tuple(_), true) => {
-            let (w, g) = (want.seq(), got.seq());
-            if w.len() != g.len() {
-                return Some(format!("{}: block count changed from {} to {}", at(path), w.len(), g.len()));
-            }
-            w.iter().zip(g).enumerate().find_map(|(i, (a, b))| {
-                path.push(PStep::Index(Value::int(i as i64)));
-                let r = mismatch(a, b, path);
-                path.pop();
-                r
-            })
-        }
-        (Type::Set(_), true) if !want.wholly_known() => None,
-        _ if want.raw_eq(got) => None,
-        _ if want.deep_marks() & SENSITIVE != 0 => Some(format!("{}: inconsistent values for sensitive attribute", at(path))),
-        _ => Some(format!("{}: was {}, but now {}", at(path), want.to_plain_json().compact(), got.to_plain_json().compact())),
-    }
-}
-
 fn first_unknown(v: &Value, path: &mut VPath) -> bool {
     if !v.is_known() {
         return true;
@@ -388,11 +337,13 @@ impl Applier<'_> {
         core.settling(&c.addr, &ch.provider, false);
         let p = c.propose(prior, &config, if updating { &old_private } else { &[] }, old_id)?;
         core.settling(&c.addr, &ch.provider, true);
-        if !p.legacy {
-            if let Some(why) = mismatch(&ch.after.unmark_deep(), &p.after.unmark_deep(), &mut Vec::new()) {
+        let faults = crate::objchange::compatible(s, &ch.after, &p.after);
+        if !p.legacy && !faults.is_empty() {
+            for (path, why) in faults {
+                let why = if path.is_empty() { why } else { format!("{path}: {why}") };
                 core.report(Diag::error("Provider produced inconsistent final plan", format!("When expanding the plan for {} to include new values learned so far during apply, provider {} produced an invalid new value for {why}.\n\nThis is a bug in the provider, which should be reported in the provider's own issue tracker.", c.name, go_quote(&c.prov.addr.to_string()))));
-                return Err(());
             }
+            return Err(());
         }
         let mut set_aside = None;
         if ch.action.creates_first() {
@@ -451,7 +402,8 @@ impl Applier<'_> {
             bad = true;
         }
         if !bad && !r.legacy {
-            if let Some(why) = mismatch(&p.after.unmark_deep(), &got, &mut Vec::new()) {
+            for (path, why) in crate::objchange::compatible(s, &p.after, &got) {
+                let why = if path.is_empty() { why } else { format!("{path}: {why}") };
                 core.report(Diag::error("Provider produced inconsistent result after apply", format!("When applying changes to {}, provider {} produced an unexpected new value: {why}.\n\nThis is a bug in the provider, which should be reported in the provider's own issue tracker.", c.name, go_quote(&format!("provider[\"{}\"]", c.prov.addr)))));
                 bad = true;
             }
@@ -792,16 +744,7 @@ mod tests {
     use super::*;
     use crate::value::Str;
 
-    #[test]
-    fn broken_promises_are_found() {
-        let o = |a: Value, b: Value| Value::object([(Str::from("a"), a), (Str::from("b"), b)].into_iter().collect());
-        let want = o(Value::unknown(Type::Str), Value::list(Type::Num, vec![Value::int(1)]));
-        assert_eq!(mismatch(&want, &o(Value::str("x"), Value::list(Type::Num, vec![Value::int(1)])), &mut vec![]), None);
-        let got = mismatch(&want, &o(Value::str("x"), Value::list(Type::Num, vec![Value::int(2)])), &mut vec![]);
-        assert_eq!(got.unwrap(), ".b[0]: was 1, but now 2");
-        assert!(settle(&want).wholly_known());
     }
-}
 
 /// Why a provisioner's output must not be shown, if it must not.
 fn hidden(marks: crate::value::Marks) -> Option<&'static str> {

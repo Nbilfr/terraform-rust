@@ -61,6 +61,7 @@ mod mock;
 mod modules;
 mod moves;
 mod num;
+mod objchange;
 mod oldstate;
 mod pgp;
 mod plan;

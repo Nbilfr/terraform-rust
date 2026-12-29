@@ -116,6 +116,14 @@ impl<'a> Ctx<'a> {
             return Err(());
         }
         let after = p.state.ok_or(())?;
+        // Plugins built on the old SDK cannot be held to this exactly.
+        let faults = crate::objchange::plan_valid(s, &before, &conf, &after.unmark_deep());
+        if !p.legacy && !faults.is_empty() {
+            for (path, why) in faults {
+                self.core.report(Diag::error("Provider produced invalid plan", format!("Provider {} planned an invalid value for {}{path}: {why}.\n\nThis is a bug in the provider, which should be reported in the provider's own issue tracker.", crate::value::go_quote(&self.prov.addr.to_string()), self.addr)));
+            }
+            return Err(());
+        }
         let mut replace: Vec<VPath> = Vec::new();
         if prior.is_some() {
             for path in p.replace {
