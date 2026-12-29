@@ -1726,6 +1726,10 @@ impl Scope for At<'_> {
         self.heed_all(v, e)
     }
 
+    fn namespaced(&self, func: &str) -> Option<String> {
+        self.core.namespaced(self.m, func)
+    }
+
     fn check(&self, body: &Body, s: &Block) -> bool {
         if self.core.phase() != Phase::Validate {
             return true;
@@ -1775,10 +1779,12 @@ impl Scope for At<'_> {
                 }
             }
             ("terraform", Some(n)) => match &**n {
+                "env" => err("Invalid \"terraform\" attribute", "The terraform.env attribute was deprecated in v0.10 and removed in v0.12. The \"state environment\" concept was renamed to \"workspace\" in v0.12, and so the workspace name can now be accessed using the terraform.workspace attribute.", r),
                 "workspace" => Ok((Value::str(&core.opts.workspace), 1)),
                 "applying" => Ok((Value::bool(core.phase() == Phase::Apply).marked(EPHEMERAL), 1)),
                 _ => err("Invalid \"terraform\" attribute", format!("The \"terraform\" object does not have an attribute named {}. The only supported attributes are terraform.workspace, the name of the currently-selected workspace, and terraform.applying, a boolean which is true only during apply.", go_quote(n)), r),
             },
+            ("action", Some(_)) => err("Invalid reference", "Actions can not be referenced in this context. They can only be referenced from within a resource's lifecycle actions list.", r),
             ("count", Some(n)) if &**n == "index" => match &self.rep.count {
                 Some(v) => Ok((v.clone(), 1)),
                 None => err("Reference to \"count\" in non-counted context", "The \"count\" object can only be used in \"module\", \"resource\", and \"data\" blocks, and only when the \"count\" argument is set.", r),

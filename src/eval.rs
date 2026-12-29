@@ -18,6 +18,10 @@ pub trait Scope {
     fn renders(&self) -> bool {
         true
     }
+    /// The full name of a provider function written without its namespace.
+    fn namespaced(&self, _: &str) -> Option<String> {
+        None
+    }
     /// Told of each expression whose value goes to a provider.
     fn passed(&self, v: Value, _: &Expr) -> Value {
         v
@@ -557,12 +561,13 @@ impl Ctx<'_> {
         }
         self.scope.call(name, &vals).or_else(|e| {
             if e.unknown_function {
+                let hint = (!name.contains("::")).then(|| self.scope.namespaced(name)).flatten().map_or_else(String::new, |full| format!(" Did you mean {}?", go_quote(&full)));
                 let what = if name.contains("::") { "Unknown provider function" } else { "Call to unknown function" };
                 let msg = match name.rsplit_once("::") {
-                    Some((space, _)) if space.split("::").next() != Some("provider") => format!("The function namespace {} is not valid. Provider function calls must use the \"provider::\" namespace prefix.", go_quote(space)),
+                    Some((space, _)) if space.split("::").next() != Some("provider") => format!("The function namespace {} is not valid. Provider function calls must use the \"provider::\" namespace prefix.", go_quote(space.split("::").next().unwrap_or(space))),
                     None => {
                         let own = ["try", "can", "convert", "templatefile", "templatestring"];
-                        e.msg + &crate::decode::suggest(name, crate::funcs::names().chain(own))
+                        e.msg + &crate::decode::suggest(name, crate::funcs::names().chain(own)) + &hint
                     }
                     _ => e.msg,
                 };

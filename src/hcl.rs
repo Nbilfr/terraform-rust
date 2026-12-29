@@ -1083,7 +1083,7 @@ impl<'a> P<'a> {
         while self.looking("::") {
             self.i += 2;
             let Some((n, _)) = self.ident() else {
-                return Err(self.err_here("Missing function name", "Expected a function name after the namespace."));
+                return Err(self.err_here("Missing function name", "Function scope resolution symbol :: must be followed by a function name in this scope."));
             };
             full = format!("{full}::{n}");
             self.ws();

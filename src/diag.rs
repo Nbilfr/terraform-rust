@@ -1,9 +1,10 @@
 //! Diagnostics and how they are shown on the terminal.
 
+use std::collections::BTreeMap;
 use crate::hcl::{self, line_col, Range, SynErr};
 use crate::json::Json;
 use crate::render::{color, wrap};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Signatures of every built-in function, in the documented JSON format.
 pub const FUNCTIONS: &str = include_str!("data/functions.json");
@@ -140,8 +141,24 @@ fn snippet(r: Range, around: Option<Range>, on: bool) -> String {
     out
 }
 
-/// Parameters of a built-in function as written in its documentation.
+/// Parameters of the provider functions met so far, by full name.
+static PROVIDED: Mutex<BTreeMap<String, Json>> = Mutex::new(BTreeMap::new());
+
+/// Records the parameters of a provider function, for diagnostics about it.
+pub fn declare(name: &str, params: &[String], variadic: Option<&str>) {
+    let named = |n: &str| format!("{{\"name\":{}}}", crate::value::go_quote(n));
+    let fixed = params.iter().map(|p| named(p)).collect::<Vec<_>>().join(",");
+    let rest = variadic.map_or_else(String::new, |v| format!(",\"variadic_parameter\":{}", named(v)));
+    if let Ok(json) = Json::parse(&format!("{{\"parameters\":[{fixed}]{rest}}}")) {
+        PROVIDED.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string(), json);
+    }
+}
+
+/// Parameters of a function as written in its documentation.
 pub fn signature(name: &str) -> Option<Json> {
+    if name.starts_with("provider::") {
+        return PROVIDED.lock().unwrap_or_else(PoisonError::into_inner).get(name).cloned();
+    }
     static ALL: OnceLock<Json> = OnceLock::new();
     let all = ALL.get_or_init(|| Json::parse(FUNCTIONS).unwrap_or(Json::Null));
     all.get("function_signatures")?.get(name.strip_prefix("core::").unwrap_or(name)).cloned()

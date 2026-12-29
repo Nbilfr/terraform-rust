@@ -182,10 +182,27 @@ impl Core {
             None => return Err(unknown(format!("There is no function named {}. Ensure that provider name {} is declared in this module's required_providers block, and that this provider offers a function named {}.", go_quote(name), go_quote(local), go_quote(func)))),
         };
         if addr.is_builtin() {
+            if let Some((_, param)) = BUILTIN_FUNCTIONS.iter().find(|(f, _)| *f == func) {
+                crate::diag::declare(name, &[param.to_string()], None);
+            }
             return builtin(func, args).unwrap_or_else(|| Err(unknown(format!("The function {} is not available from the provider {}.", go_quote(func), go_quote(local)))));
         }
         let p = self.function_provider(&addr).map_err(FnErr::new)?;
         p.function(local, func, args)
+    }
+
+    /// The provider function a bare name may have been meant for.
+    pub fn namespaced(&self, m: usize, func: &str) -> Option<String> {
+        let mut required: Vec<_> = self.cfg.modules[m].required.iter().collect();
+        required.sort_by(|a, b| a.0.cmp(b.0));
+        required.into_iter().find_map(|(local, (addr, _))| {
+            let offered = if addr.is_builtin() {
+                BUILTIN_FUNCTIONS.iter().any(|(f, _)| *f == func)
+            } else {
+                self.function_provider(addr).ok().is_some_and(|p| p.signature(func).ok().flatten().is_some())
+            };
+            offered.then(|| format!("provider::{local}::{func}"))
+        })
     }
 
     /// Functions work on a provider that was never configured.
@@ -252,8 +269,11 @@ impl Provider {
         let variadic = field(&sig, 2).map(|p| p.bytes());
         let ty = |m: &[u8], n: u32| field(m, n).and_then(|t| crate::json::Json::parse(t.str()).ok()).and_then(|j| Type::from_json(&j).ok()).unwrap_or(Type::Dyn);
         let ret = ty(field(&sig, 3).map_or(&[], |f| f.bytes()), 1);
+        let named = |p: &[u8]| field(p, 1).map_or("", |f| f.str()).to_string();
+        let names: Vec<String> = params.iter().map(|p| named(p)).collect();
+        crate::diag::declare(&format!("provider::{local}::{name}"), &names, variadic.map(named).as_deref());
         if args.len() < params.len() || (args.len() > params.len() && variadic.is_none()) {
-            return Err(FnErr::new(format!("expected {}{} arguments, got {}", if variadic.is_some() { "at least " } else { "" }, params.len(), args.len())));
+            return Err(miscounted(args.len(), params.len(), variadic.is_some()));
         }
         let mut msg = Msg::new().str(1, name);
         let mut marks = Marks::default();
@@ -264,10 +284,12 @@ impl Provider {
             marks |= a.deep_marks();
             let want = ty(p, 2);
             let v = a.unmark_deep().convert(&want).map_err(|e| FnErr::arg(i, e))?;
-            if v.is_null() && !flag(3) {
-                return Err(FnErr::arg(i, "argument must not be null"));
+            if !v.wholly_known() && !flag(4) {
+                unknown = true;
+            } else if v.is_null() && !flag(3) {
+                let name = names.get(i).cloned().unwrap_or_else(|| variadic.map(named).unwrap_or_default());
+                return Err(FnErr::new(format!("argument {} cannot be null", go_quote(&name))));
             }
-            unknown |= !v.wholly_known() && !flag(4);
             msg = msg.value(2, &v, &want);
         }
         if unknown {
@@ -286,7 +308,15 @@ impl Provider {
     }
 }
 
+fn miscounted(got: usize, want: usize, variadic: bool) -> FnErr {
+    let which = if got < want { "not enough" } else { "too many" };
+    FnErr::new(format!("{which} function arguments: expected {}{want}, got {got}", if variadic { "at least " } else { "" }))
+}
+
 // ---- Functions of the built-in provider ----
+
+/// Each function of the built-in provider and the name of its only parameter.
+const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[("encode_expr", "value"), ("encode_tfvars", "value"), ("decode_tfvars", "src")];
 
 pub(crate) fn builtin(name: &str, args: &[Value]) -> Option<Result<Value, FnErr>> {
     let f: fn(&Value) -> Result<Value, FnErr> = match name {
@@ -295,9 +325,19 @@ pub(crate) fn builtin(name: &str, args: &[Value]) -> Option<Result<Value, FnErr>
         "decode_tfvars" => decode_tfvars,
         _ => return None,
     };
-    let [v] = args else { return Some(Err(FnErr::new(format!("expected 1 argument, got {}", args.len())))) };
+    let [v] = args else { return Some(Err(miscounted(args.len(), 1, false))) };
     let marks = v.deep_marks();
-    let plain = v.unmark_deep();
+    let mut plain = v.unmark_deep();
+    if name == "decode_tfvars" {
+        plain = match plain.convert(&Type::Str) {
+            Ok(text) => text,
+            Err(e) => return Some(Err(FnErr::arg(0, e))),
+        };
+    }
+    // No parameter of these functions accepts null.
+    if plain.is_null() {
+        return Some(Err(FnErr::arg(0, "argument must not be null")));
+    }
     if !plain.wholly_known() {
         let first = match &plain.ty {
             _ if name != "encode_expr" || !plain.never_null() => "",
@@ -372,14 +412,12 @@ fn quote(s: &str) -> String {
 }
 
 fn encode_tfvars(v: &Value) -> Result<Value, FnErr> {
-    if v.is_null() {
-        return Err(FnErr::arg(0, "cannot encode a null value in tfvars syntax"));
-    }
-    let m = v.entries().ok_or_else(|| FnErr::arg(0, "invalid value to encode: must be an object whose attribute names will become the encoded variable names"))?;
+    // The provider reports these as failures of the call, not of the argument.
+    let m = v.entries().ok_or_else(|| FnErr::new("invalid value to encode: must be an object whose attribute names will become the encoded variable names"))?;
     let mut out = String::new();
     for (k, x) in m {
         if !crate::hcl::valid_identifier(k) {
-            return Err(FnErr::arg(0, format!("invalid variable name {}: must be a valid identifier, per Terraform's rules for input variable declarations", go_quote(k))));
+            return Err(FnErr::new(format!("invalid variable name {}: must be a valid identifier, per Terraform's rules for input variable declarations", go_quote(k))));
         }
         out += &format!("{k} = ");
         literal(x, &mut out);
@@ -389,13 +427,33 @@ fn encode_tfvars(v: &Value) -> Result<Value, FnErr> {
 }
 
 fn decode_tfvars(v: &Value) -> Result<Value, FnErr> {
-    let s = v.as_str().ok_or_else(|| FnErr::new(if v.is_null() { "cannot decode tfvars from a null value" } else { "argument must be a string" }))?;
+    let s = v.as_str().unwrap_or("");
     let show = |what: &str, e: crate::hcl::SynErr| FnErr::new(format!("{what}: {}: {}; {}", crate::core::place(e.range), e.summary, e.detail));
     let b = crate::hcl::parse_body(crate::hcl::add_source("<decode_tfvars argument>", s)).map_err(|e| show("invalid tfvars syntax", e))?;
     if let Some(x) = b.blocks.first() {
-        return Err(FnErr::new(format!("invalid tfvars content: Blocks are not allowed here: {}", x.ty)));
+        let why = crate::hcl::SynErr {
+            summary: format!("Unexpected {} block", go_quote(&x.ty)),
+            detail: "Blocks are not allowed here.".into(),
+            range: x.ty_r,
+        };
+        return Err(show("invalid tfvars content", why));
     }
-    let m = b.attrs.iter().map(|a| Ok((a.name.clone(), crate::eval::eval(&a.expr, &crate::config::Static).map_err(|e| show(&format!("invalid expression for variable {}", go_quote(&a.name)), e))?)));
+    let m = b.attrs.iter().map(|a| {
+        let value = crate::eval::eval(&a.expr, &crate::config::Static).map_err(|mut e| {
+            // Only the name that cannot be looked up is pointed at.
+            let mut name = None;
+            a.expr.refs(&mut |root, _, r| {
+                if name.is_none() && r.start == e.range.start {
+                    name = Some(r.start + root.len() as u32);
+                }
+            });
+            if let Some(end) = name.filter(|_| e.summary == "Variables not allowed") {
+                e.range.end = end;
+            }
+            show(&format!("invalid expression for variable {}", go_quote(&a.name)), e)
+        })?;
+        Ok((a.name.clone(), value))
+    });
     Ok(Value::object(m.collect::<Result<BTreeMap<_, _>, FnErr>>()?))
 }
 
