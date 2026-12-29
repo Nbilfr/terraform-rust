@@ -42,6 +42,7 @@ mod funcs;
 mod genconfig;
 mod getter;
 mod godeflate;
+mod goregex;
 mod graph;
 mod hcl;
 mod imports;

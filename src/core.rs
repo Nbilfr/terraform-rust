@@ -1290,9 +1290,21 @@ fn key(v: &Value) -> String {
 struct Template<'a> {
     vars: &'a Value,
     outer: &'a dyn Scope,
+    /// `templatefile` may read further files; `templatestring` may not.
+    files: bool,
 }
 
+/// Functions whose results depend on what is on disk.
+const FILE_FUNCTIONS: &[&str] = &[
+    "file", "fileexists", "fileset", "filebase64", "filebase64sha256", "filebase64sha512", "filemd5", "filesha1",
+    "filesha256", "filesha512", "templatefile",
+];
+
 impl Scope for Template<'_> {
+    fn renders(&self) -> bool {
+        false
+    }
+
     fn resolve(&self, root: &Str, _: &[Step], r: Range) -> Res<(Value, usize)> {
         match self.vars.entries().and_then(|m| m.get(root)) {
             Some(v) => Ok((v.clone(), 0)),
@@ -1301,28 +1313,60 @@ impl Scope for Template<'_> {
     }
 
     fn call(&self, name: &str, args: &[Value]) -> Result<Value, FnErr> {
-        if matches!(name, "templatefile" | "templatestring") {
-            return Err(FnErr::new(format!("cannot recursively call {name} from inside another template function")));
+        let bare = name.strip_prefix("core::").unwrap_or(name);
+        let why = if matches!(bare, "templatefile" | "templatestring") {
+            Some(format!("cannot recursively call {bare} from inside another template function"))
+        } else if !self.files && FILE_FUNCTIONS.contains(&bare) {
+            Some(format!("cannot use filesystem access functions like {bare} in templatestring templates; consider passing the function result as a template variable instead"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(FnErr { refused: true, ..FnErr::new(why) });
         }
         self.outer.call(name, args)
     }
 }
 
-pub fn template(name: &str, text: &str, vars: &Value, outer: &dyn Scope) -> Result<Value, FnErr> {
-    let vars = if vars.is_null() { Value::object(BTreeMap::new()) } else { vars.clone() };
+pub fn template(name: &str, text: &str, vars: &Value, files: bool, outer: &dyn Scope) -> Result<Value, FnErr> {
+    if vars.is_null() {
+        return Err(FnErr::arg(1, "argument must not be null"));
+    }
     if !vars.is_known() {
         return Ok(Value::unknown(Type::Dyn));
     }
-    if vars.entries().is_none() {
+    let Some(entries) = vars.entries() else {
         return Err(FnErr::arg(1, "invalid vars value: must be a map"));
+    };
+    if let Some(bad) = entries.keys().find(|k| !hcl::valid_identifier(k)) {
+        return Err(FnErr::arg(1, format!("invalid template variable name {}: must start with a letter, followed by zero or more letters, digits, and underscores", go_quote(bad))));
     }
     let id = hcl::add_source(name, text);
     let show = |e: SynErr| match e.detail.starts_with("vars map does not contain key") {
         true => FnErr::arg(1, format!("{}, referenced at {}", e.detail, place(e.range))),
         false => FnErr::new(format!("{}: {}; {}", place(e.range), e.summary, e.detail)),
     };
-    let e = hcl::parse_template(id).map_err(show)?;
-    let v = eval::eval(&e, &Template { vars: &vars, outer }).map_err(show)?;
+    let e = hcl::parse_template(id).map_err(|x| {
+        let mut x = show(x);
+        if !files {
+            x = FnErr::arg(0, format!("invalid template: {}", x.msg));
+        }
+        x
+    })?;
+    // Every variable the template mentions must be given, used or not.
+    let mut missing = None;
+    e.refs(&mut |root, _, r| {
+        if missing.is_none() && !entries.contains_key(root) {
+            missing = Some((root.clone(), r));
+        }
+    });
+    if let Some((root, r)) = missing {
+        return Err(FnErr::arg(1, format!("vars map does not contain key {}, referenced at {}", go_quote(&root), place(r))));
+    }
+    let v = eval::eval(&e, &Template { vars, outer, files }).map_err(show)?;
+    if v.is_null() {
+        return Err(FnErr::new(format!("{}: Template result is null; The result of the template is null, which is not a valid result for a templatestring call.", place(e.r))));
+    }
     Ok(v.marked(vars.deep_marks()))
 }
 
@@ -1334,16 +1378,30 @@ pub fn call(name: &str, args: &[Value], env: &Env, outer: &dyn Scope) -> Result<
     }
     let [src, vars] = args else { return Err(FnErr::new(format!("expected 2 arguments, got {}", args.len()))) };
     let marks = src.marks | vars.marks;
-    let Some(s) = src.as_str() else {
-        return if src.is_known() { Err(FnErr::arg(0, "a string is required")) } else { Ok(Value::unknown(Type::Dyn).marked(marks)) };
-    };
-    let v = if bare == "templatefile" {
-        let text = String::from_utf8(funcs::read(s, env)?).map_err(|_| FnErr::arg(0, format!("contents of {s} are not valid UTF-8")))?;
-        template(s, &text, vars, outer)
+    let file = bare == "templatefile";
+    if vars.is_null() {
+        return Err(FnErr::arg(1, "argument must not be null"));
+    }
+    if !src.is_known() || !vars.is_known() {
+        let ty = if file { Type::Dyn } else { Type::Str };
+        return Ok(Value::unknown(ty).marked(marks));
+    }
+    let v = if file {
+        if src.is_null() {
+            return Err(FnErr::arg(0, "argument must not be null"));
+        }
+        let path = src.convert(&Type::Str).map_err(|e| FnErr::arg(0, e))?;
+        let path = path.as_str().unwrap_or("");
+        let text = funcs::read_text(path, env).map_err(|e| funcs::redact(e, args, env))?;
+        template(path, &text, vars, true, outer)?
     } else {
-        template("<templatestring argument>", s, vars, outer)
+        let Some(text) = src.as_str() else {
+            return Err(FnErr::arg(0, "invalid template value: a string is required"));
+        };
+        let v = template("<templatestring argument>", text, vars, false, outer)?;
+        v.convert(&Type::Str).map_err(|e| FnErr::new(format!("invalid template result: {e}")))?
     };
-    v.map(|v| v.marked(marks))
+    Ok(v.marked(marks))
 }
 
 /// The call an error at `r` came from: the innermost one around it.

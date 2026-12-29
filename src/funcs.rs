@@ -7,6 +7,7 @@
 //! Conversion, null checks, unknown propagation and marks are handled centrally.
 
 use crate::eval::{index, iterate, FnErr};
+use crate::goregex;
 use crate::hcl::Range;
 use crate::json::Json;
 use crate::num::Num;
@@ -439,7 +440,9 @@ static TABLE: &[(&str, &str, F)] = &[
     ("replace", "sss>s", |a, _| {
         let (t, from, to) = (s(&a[0]), s(&a[1]), s(&a[2]));
         if from.len() > 1 && from.starts_with('/') && from.ends_with('/') {
-            let re = compile(&from[1..from.len() - 1])?;
+            // This one reports the pattern error as the regexp package words it.
+            let re = goregex::compile(&from[1..from.len() - 1])
+                .map_err(|e| FnErr::new(format!("error parsing regexp: {}: `{}`", e.code, e.part)))?;
             return ok_str(re.replace_all(t, to));
         }
         ok_str(t.replace(from, to))
@@ -658,20 +661,14 @@ static TABLE: &[(&str, &str, F)] = &[
         Ok(if matches!(a[1].ty, Type::Tuple(_)) { Value::object(m) } else { Value::map(elem_ty(&a[1]), m) })
     }),
     // ---- Filesystem ----
-    ("file", "s>s", |a, e| {
-        let p = s(&a[0]);
-        match String::from_utf8(read(p, e)?) {
-            Ok(t) => ok_str(t),
-            Err(_) => bad(0, format!("contents of {p:?} are not valid UTF-8; use the filebase64 function to obtain the Base64 encoded contents or the other file functions (e.g. filemd5, filesha256) to obtain file hashing results instead")),
-        }
-    }),
+    ("file", "s>s", |a, e| ok_str(read_text(s(&a[0]), e)?)),
     ("filebase64", "s>s", |a, e| ok_str(B64.encode(read(s(&a[0]), e)?))),
-    ("filebase64sha256", "s>s", |a, e| ok_str(B64.encode(sha2::Sha256::digest(read(s(&a[0]), e)?)))),
-    ("filebase64sha512", "s>s", |a, e| ok_str(B64.encode(sha2::Sha512::digest(read(s(&a[0]), e)?)))),
-    ("filemd5", "s>s", |a, e| ok_str(hex(md5::Md5::digest(read(s(&a[0]), e)?)))),
-    ("filesha1", "s>s", |a, e| ok_str(hex(sha1::Sha1::digest(read(s(&a[0]), e)?)))),
-    ("filesha256", "s>s", |a, e| ok_str(hex(sha2::Sha256::digest(read(s(&a[0]), e)?)))),
-    ("filesha512", "s>s", |a, e| ok_str(hex(sha2::Sha512::digest(read(s(&a[0]), e)?)))),
+    ("filebase64sha256", "s>s", |a, e| ok_str(B64.encode(sha2::Sha256::digest(read_to_hash(s(&a[0]), e)?)))),
+    ("filebase64sha512", "s>s", |a, e| ok_str(B64.encode(sha2::Sha512::digest(read_to_hash(s(&a[0]), e)?)))),
+    ("filemd5", "s>s", |a, e| ok_str(hex(md5::Md5::digest(read_to_hash(s(&a[0]), e)?)))),
+    ("filesha1", "s>s", |a, e| ok_str(hex(sha1::Sha1::digest(read_to_hash(s(&a[0]), e)?)))),
+    ("filesha256", "s>s", |a, e| ok_str(hex(sha2::Sha256::digest(read_to_hash(s(&a[0]), e)?)))),
+    ("filesha512", "s>s", |a, e| ok_str(hex(sha2::Sha512::digest(read_to_hash(s(&a[0]), e)?)))),
     ("fileexists", "s>b", |a, e| {
         let p = resolve(s(&a[0]), e);
         match std::fs::metadata(&p) {
@@ -681,18 +678,99 @@ static TABLE: &[(&str, &str, F)] = &[
             Err(x) => bad(0, format!("failed to stat {:?}: {x}", s(&a[0]))),
         }
     }),
-    ("fileset", "ss>a", |a, e| {
-        let root = resolve(s(&a[0]), e);
-        let re = glob_regex(s(&a[1])).map_err(|_| {
-            let (dir, p) = (s(&a[0]), s(&a[1]));
-            let whole = if dir == "." { p.to_string() } else { format!("{dir}/{p}") };
-            FnErr::new(format!("failed to glob pattern {}: syntax error in pattern", go_quote(&native(&whole))))
-        })?;
-        let mut out = Vec::new();
-        list_files(&root, String::new(), &mut out).map_err(|x| FnErr::new(format!("failed to glob pattern: {x}")))?;
-        Ok(Value::set(Type::Str, out.into_iter().filter(|p| re.is_match(p)).map(Value::str).collect()))
-    }),
+    ("fileset", "ss>a", |a, e| fileset(s(&a[0]), s(&a[1]), e)),
 ];
+
+/// The files under `dir` that match `pattern`, named relative to `dir`.
+fn fileset(dir: &str, pattern: &str, e: &Env) -> R {
+    let root = lexical_clean(&resolve(dir, e).to_string_lossy());
+    // The pattern is joined to the directory and tidied before it is matched, so
+    // `..` in it can lead elsewhere.
+    let full = lexical_clean(&format!("{root}/{pattern}"));
+    let syntax = || {
+        let shown = if dir == "." { pattern.to_string() } else { format!("{dir}/{pattern}") };
+        FnErr::new(format!("failed to glob pattern {}: syntax error in pattern", go_quote(&native(&shown))))
+    };
+    let parts: Vec<&str> = full.split('/').collect();
+    // Each path element is a pattern of its own, so a brace cannot span a separator.
+    let balanced = |p: &&str| p.matches('{').count() == p.matches('}').count();
+    if !parts.iter().all(balanced) {
+        return Err(syntax());
+    }
+    let meta = parts.iter().position(|p| p.contains(['*', '?', '[', '{', '\\'])).unwrap_or(parts.len() - 1);
+    let base = parts[..meta].join("/");
+    let re = glob_regex(&parts[meta..].join("/")).map_err(|_| syntax())?;
+    let start = match base.as_str() {
+        "" if full.starts_with('/') => "/",
+        "" => ".",
+        b => b,
+    };
+    let mut found = Vec::new();
+    if Path::new(start).is_dir() {
+        list_files(Path::new(start), String::new(), &mut found).map_err(|x| FnErr::new(format!("failed to glob pattern: {x}")))?;
+    }
+    let relative = |name: &str| {
+        let path = if base.is_empty() && !full.starts_with('/') { name.to_string() } else { format!("{base}/{name}") };
+        relative_to(&root, &path)
+    };
+    let names = found.iter().filter(|p| re.is_match(p)).map(|p| Value::str(relative(p)));
+    Ok(Value::set(Type::Str, names.collect()))
+}
+
+/// Go's `filepath.Clean` over `/`-separated text.
+fn lexical_clean(p: &str) -> String {
+    let p = if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+    let rooted = p.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for part in p.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if out.last().is_some_and(|l| *l != ".." && !l.ends_with(':')) => {
+                out.pop();
+            }
+            ".." if !rooted => out.push(".."),
+            ".." => {}
+            other => out.push(other),
+        }
+    }
+    let joined = out.join("/");
+    match (rooted, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".into(),
+        (false, false) => joined,
+    }
+}
+
+/// Go's `filepath.Rel` for two cleaned paths.
+fn relative_to(root: &str, path: &str) -> String {
+    if root == "." && !path.starts_with("../") {
+        return path.to_string();
+    }
+    let split = |p: &str| p.split('/').filter(|s| !s.is_empty() && *s != ".").map(String::from).collect::<Vec<_>>();
+    let (from, to) = (split(root), split(path));
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    std::iter::repeat_n("..".to_string(), from.len() - shared).chain(to[shared..].iter().cloned()).collect::<Vec<_>>().join("/")
+}
+
+/// Removes a sensitive argument from the messages the original removes it from.
+/// Errors that come from the system or from other libraries name it regardless.
+pub fn redact(mut e: FnErr, args: &[Value], env: &Env) -> FnErr {
+    const HIDDEN: &str = "(sensitive value)";
+    let secret = |v: &Value| v.deep_marks().0 & SENSITIVE.0 != 0;
+    if !args.iter().any(secret) {
+        return e;
+    }
+    if e.msg.starts_with("failed to glob pattern \"") {
+        e.msg = format!("failed to glob pattern {HIDDEN}: syntax error in pattern");
+    }
+    let hides = ["no file exists at ", "contents of ", "failed to decode base64 data ", "lookup failed to find key ", "failed to stat "];
+    if hides.iter().any(|start| e.msg.starts_with(start)) {
+        for text in args.iter().filter(|v| secret(v)).filter_map(Value::as_str) {
+            e.msg = e.msg.replace(&go_quote(text), HIDDEN).replace(&go_quote(&shown_path(text, env)), HIDDEN);
+        }
+    }
+    e
+}
 
 /// Functions that keep marks nested inside their arguments instead of moving
 /// them all to the result.
@@ -771,7 +849,7 @@ pub fn call(name: &str, args: &[Value], env: &Env) -> R {
         vals.push(a);
     }
     let ret_ty = param_type(ret.bytes().next().unwrap_or(b'a'));
-    let out = if unknown { Value::unknown(open_type(bare, &vals)?.unwrap_or(ret_ty)) } else { f(&vals, env)? };
+    let out = if unknown { Value::unknown(open_type(bare, &vals)?.unwrap_or(ret_ty)) } else { f(&vals, env).map_err(|e| redact(e, args, env))? };
     let out = if MAYBE_NULL.contains(&bare) { out } else { out.not_null() };
     // These three decide about marks themselves.
     if matches!(bare, "nonsensitive" | "issensitive" | "ephemeralasnull" | "type") {
@@ -937,6 +1015,8 @@ fn to(a: &[Value], ty: Type) -> R {
         return a[0].convert(&ty).map(|_| Value::unknown(ty.clone())).map_err(|_| FnErr::arg(0, format!("cannot convert {} to {}", a[0].ty.friendly(), ty.friendly())));
     }
     a[0].convert(&ty).map_err(|e| match a[0].as_str() {
+        // The message must not repeat a value that is meant to stay hidden.
+        Some(_) if a[0].marks.0 & SENSITIVE.0 != 0 => FnErr::arg(0, format!("cannot convert this sensitive {} to {}", a[0].ty.friendly(), ty.friendly())),
         Some(t) if ty == Type::Bool => FnErr::arg(0, format!("cannot convert {} to bool; only the strings \"true\" or \"false\" are allowed", go_quote(t))),
         Some(t) if ty == Type::Num => FnErr::arg(0, format!("cannot convert {} to number; given string must be a decimal representation of a number", go_quote(t))),
         Some(t) if ty.is_primitive() => FnErr::arg(0, format!("cannot convert {} to {}; {e}", go_quote(t), ty.friendly())),
@@ -1154,23 +1234,12 @@ fn range(a: &[Value]) -> R {
 // ---- Regular expressions ----
 
 fn compile(p: &str) -> Result<regex::Regex, FnErr> {
-    regex::Regex::new(p).map_err(|e| FnErr::arg(0, format!("invalid regexp pattern: {}", go_regexp_error(p, &e.to_string()))))
-}
-
-/// A pattern error in the words of Go's `regexp/syntax`.
-fn go_regexp_error(pattern: &str, rust: &str) -> String {
-    let what = rust.rsplit_once("error: ").map_or(rust, |(_, w)| w).trim_end_matches('.');
-    let column = rust.lines().find(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '^')).map(|l| l.find('^').unwrap_or(4).saturating_sub(4));
-    let from = |i: usize| pattern.chars().skip(i).collect::<String>();
-    match what {
-        "unclosed group" => format!("missing closing ) in {pattern}"),
-        "unopened group" => format!("unexpected ) in {pattern}"),
-        "unclosed character class" => format!("missing closing ] in {}", pattern.find('[').map_or(pattern, |i| &pattern[i..])),
-        "repetition operator missing expression" => format!("missing argument to repetition operator in {}", from(column.unwrap_or(0)).chars().take(1).collect::<String>()),
-        w if w.starts_with("look-around") => format!("invalid or unsupported Perl syntax in {}", from(column.unwrap_or(0)).chars().take(3).collect::<String>()),
-        w if w.starts_with("backreferences") || w.starts_with("unrecognized escape") => format!("invalid escape sequence in {}", from(column.unwrap_or(0)).chars().take(2).collect::<String>()),
-        _ => what.to_string(),
+    let re = goregex::compile(p).map_err(|e| FnErr::arg(0, format!("invalid regexp pattern: {} in {}", e.code, e.part)))?;
+    let named = re.capture_names().skip(1).filter(Option::is_some).count();
+    if named > 0 && named < re.captures_len() - 1 {
+        return Err(FnErr::arg(0, "invalid regexp pattern: cannot mix both named and unnamed capture groups"));
     }
+    Ok(re)
 }
 
 fn captures(re: &regex::Regex, c: &regex::Captures) -> Value {
@@ -1814,16 +1883,56 @@ pub fn resolve(p: &str, e: &Env) -> PathBuf {
     }
 }
 
+/// A path as the operating system was asked for it, which is how Go reports it.
+fn shown_path(p: &str, e: &Env) -> String {
+    native(&lexical_clean(&resolve(p, e).to_string_lossy()))
+}
+
+/// What Go says when a file cannot be opened or read.
+fn os_failure(path: &Path, x: &std::io::Error) -> (&'static str, String) {
+    if path.is_dir() {
+        return ("read", if cfg!(windows) { "Incorrect function." } else { "is a directory" }.into());
+    }
+    let why = x.to_string();
+    let why = why.split(" (os error").next().unwrap_or_default();
+    let mut letters = why.chars();
+    let why = match letters.next() {
+        // Unix messages are lower case in Go and capitalized in Rust.
+        Some(first) if !cfg!(windows) => first.to_lowercase().chain(letters).collect(),
+        _ => why.to_string(),
+    };
+    ("open", why)
+}
+
+/// Contents for the functions that return them; errors blame the path argument.
 pub fn read(p: &str, e: &Env) -> Result<Vec<u8>, FnErr> {
     let path = resolve(p, e);
     std::fs::read(&path).map_err(|x| {
-        let shown = path.to_string_lossy().replace('\\', "/");
         FnErr::arg(0, match x.kind() {
-            std::io::ErrorKind::NotFound => format!("no file exists at {}; this function works only with files that are distributed as part of the configuration source code, so if this file will be created by a resource in this configuration you must instead obtain this result from an attribute of that resource", go_quote(&shown)),
-            _ if path.is_dir() => format!("{shown} is a directory, not a file"),
-            _ => format!("failed to read file {shown}: {x}"),
+            std::io::ErrorKind::NotFound => format!("no file exists at {}; this function works only with files that are distributed as part of the configuration source code, so if this file will be created by a resource in this configuration you must instead obtain this result from an attribute of that resource", go_quote(p)),
+            _ => {
+                let (verb, why) = os_failure(&path, &x);
+                match verb {
+                    "read" => format!("failed to read file: read {}: {why}", shown_path(p, e)),
+                    _ => format!("open {}: {why}", shown_path(p, e)),
+                }
+            }
         })
     })
+}
+
+/// Contents for the hashing functions, which report the system's own error.
+fn read_to_hash(p: &str, e: &Env) -> Result<Vec<u8>, FnErr> {
+    let path = resolve(p, e);
+    std::fs::read(&path).map_err(|x| {
+        let (verb, why) = os_failure(&path, &x);
+        FnErr::new(format!("{verb} {}: {why}", shown_path(p, e)))
+    })
+}
+
+/// A file that has to be text.
+pub fn read_text(p: &str, e: &Env) -> Result<String, FnErr> {
+    String::from_utf8(read(p, e)?).map_err(|_| FnErr::new(format!("contents of {} are not valid UTF-8; use the filebase64 function to obtain the Base64 encoded contents or the other file functions (e.g. filemd5, filesha256) to obtain file hashing results instead", go_quote(p))))
 }
 
 /// The separators of the host, as Go's `path/filepath` writes them.

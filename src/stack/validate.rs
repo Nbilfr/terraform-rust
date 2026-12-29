@@ -248,7 +248,7 @@ impl<'a> Ev<'a> {
     }
 
     pub(super) fn provider_function(&self, at: &At, rest: &str, args: &[Value]) -> Result<Value, FnErr> {
-        let unknown = |d: String| FnErr { arg: None, msg: d, unknown_function: true };
+        let unknown = |d: String| FnErr { arg: None, msg: d, unknown_function: true, refused: false };
         let Some((local, func)) = rest.split_once("::") else {
             return Err(unknown("The function call must include the provider name after the \"provider::\" prefix.".into()));
         };

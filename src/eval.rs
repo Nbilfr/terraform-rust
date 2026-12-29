@@ -14,6 +14,10 @@ pub trait Scope {
     /// Resolves a reference, returning how many of `steps` it consumed.
     fn resolve(&self, root: &Str, steps: &[Step], r: Range) -> Res<(Value, usize)>;
     fn call(&self, name: &str, args: &[Value]) -> Result<Value, FnErr>;
+    /// False inside a template, where no further template may be rendered.
+    fn renders(&self) -> bool {
+        true
+    }
     /// Told of each expression whose value goes to a provider.
     fn passed(&self, v: Value, _: &Expr) -> Value {
         v
@@ -30,15 +34,17 @@ pub struct FnErr {
     pub arg: Option<usize>,
     pub msg: String,
     pub unknown_function: bool,
+    /// The function may not be called where it was, whatever its arguments.
+    pub refused: bool,
 }
 
 impl FnErr {
     pub fn new(msg: impl Into<String>) -> FnErr {
-        FnErr { arg: None, msg: msg.into(), unknown_function: false }
+        FnErr { arg: None, msg: msg.into(), unknown_function: false, refused: false }
     }
 
     pub fn arg(i: usize, msg: impl Into<String>) -> FnErr {
-        FnErr { arg: Some(i), msg: msg.into(), unknown_function: false }
+        FnErr { arg: Some(i), msg: msg.into(), unknown_function: false, refused: false }
     }
 }
 
@@ -526,6 +532,13 @@ impl Ctx<'_> {
         for a in args {
             vals.push(self.eval(a)?);
         }
+        // `templatestring` renders text retrieved from elsewhere, so the shape of its
+        // first argument is checked along with the value of the second.
+        if matches!(&**name, "templatestring" | "core::templatestring") && !expand && self.scope.renders() && args.len() == 2 && vals[1].is_known() && !vals[1].is_null() {
+            if let Some(why) = template_source(&args[0]) {
+                return err("Invalid function argument", format!("Invalid value for \"template\" parameter: invalid template expression: {why}."), args[0].r);
+            }
+        }
         let sig = || crate::diag::signature(name);
         let named = |p: &Json| go_quote(p.get("name").and_then(Json::as_str).unwrap_or("arg"));
         if expand {
@@ -572,13 +585,38 @@ impl Ctx<'_> {
                     let at = args.get(i).or(args.last()).map_or(r, |a| a.r);
                     let of = sig().and_then(|s| s.get("parameters").and_then(|p| p.as_arr().get(i).map(named)).or_else(|| s.get("variadic_parameter").map(named)));
                     err("Invalid function argument", match of {
+                        // A nested diagnostic keeps its own full stop.
+                        Some(p) if e.msg.starts_with("invalid template: ") || e.msg.starts_with("failed to read file: ") => format!("Invalid value for {p} parameter: {}.", e.msg),
                         Some(p) if !e.msg.starts_with("Invalid value for") => format!("Invalid value for {p} parameter: {}.", e.msg.trim_end_matches('.')),
                         _ => e.msg,
                     }, at)
                 }
-                None => err("Error in function call", format!("Call to function \"{name}\" failed: {}.", e.msg), r),
+                None => {
+                    // Refused before its arguments mattered: point at the name alone.
+                    let at = if e.refused { Range { start: name_r.start, end: name_r.end + 1, ..name_r } } else { r };
+                    err("Error in function call", format!("Call to function \"{name}\" failed: {}.", e.msg), at)
+                }
             }
         })
+    }
+}
+
+/// Why an expression cannot be what `templatestring` takes its template from.
+fn template_source(e: &Expr) -> Option<&'static str> {
+    fn referred(e: &Expr) -> bool {
+        match &e.k {
+            Ek::Ref(..) => true,
+            Ek::Rel(of, _) | Ek::Index(of, _) => referred(of),
+            Ek::Splat { src, .. } => referred(src),
+            _ => false,
+        }
+    }
+    match &e.k {
+        Ek::Wrap(_) => Some("templatestring is only for rendering templates retrieved dynamically from elsewhere; to treat the inner expression as template syntax, write the reference expression directly without any template interpolation syntax"),
+        Ek::Lit(v) if v.ty == Type::Str => Some("templatestring is only for rendering templates retrieved dynamically from elsewhere, and so does not support providing a literal template; consider using a template string expression instead"),
+        Ek::Template(_) => Some("templatestring is only for rendering templates retrieved dynamically from elsewhere; to render an inline template, consider using a plain template string expression"),
+        _ if referred(e) => None,
+        _ => Some("must be a direct reference to a single string from elsewhere, containing valid Terraform template syntax"),
     }
 }
 

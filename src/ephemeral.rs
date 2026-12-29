@@ -171,7 +171,7 @@ impl Core {
 
     /// Calls `provider::NAME::FUNCTION`.
     pub fn provider_function(&self, m: usize, name: &str, args: &[Value]) -> Result<Value, FnErr> {
-        let unknown = |d: String| FnErr { arg: None, msg: d, unknown_function: true };
+        let unknown = |d: String| FnErr { arg: None, msg: d, unknown_function: true, refused: false };
         let rest = name.strip_prefix("provider::").unwrap_or(name);
         let Some((local, func)) = rest.split_once("::") else {
             return Err(unknown("The function call must include the provider name after the \"provider::\" prefix.".into()));
@@ -247,7 +247,7 @@ impl Provider {
     }
 
     pub(crate) fn function(&self, local: &str, name: &str, args: &[Value]) -> Result<Value, FnErr> {
-        let sig = self.signature(name).map_err(FnErr::new)?.ok_or_else(|| FnErr { arg: None, msg: format!("The function {} is not available from the provider {}.", go_quote(name), go_quote(local)), unknown_function: true })?;
+        let sig = self.signature(name).map_err(FnErr::new)?.ok_or_else(|| FnErr { arg: None, msg: format!("The function {} is not available from the provider {}.", go_quote(name), go_quote(local)), unknown_function: true, refused: false })?;
         let params: Vec<&[u8]> = Fields(&sig).filter(|(n, _)| *n == 1).map(|(_, p)| p.bytes()).collect();
         let variadic = field(&sig, 2).map(|p| p.bytes());
         let ty = |m: &[u8], n: u32| field(m, n).and_then(|t| crate::json::Json::parse(t.str()).ok()).and_then(|j| Type::from_json(&j).ok()).unwrap_or(Type::Dyn);
