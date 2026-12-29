@@ -378,7 +378,10 @@ impl<'a> Ev<'a> {
         let value = match given {
             Some(g) => {
                 let applied = v.ty.as_ref().map_or_else(|| g.clone(), |t| t.defaults.apply(g));
-                applied.convert(&ty).unwrap_or_else(|_| Value::unknown(ty.clone()))
+                applied.convert(&ty).unwrap_or_else(|why| {
+                    self.report(Diag::error("Invalid value for root input variable", format!("Cannot use the given value for input variable {}: {why}.", crate::value::go_quote(name))));
+                    Value::unknown(ty.clone())
+                })
             }
             None if self.r().inspecting && !self.r().inputs.contains_key(name) => Value::unknown(ty.clone()),
             None => self.default_of(v).0.unwrap_or_else(|| Value::unknown(ty.clone())),
@@ -691,6 +694,12 @@ impl<'a> Ev<'a> {
             parallelism: 10, minimal: false, refresh: true, destroy: mode == Mode::Destroy, refresh_only: mode == Mode::RefreshOnly, targets: Vec::new(), excludes: Vec::new(), replace: Vec::new(), generate: None, invoke: None,
             workspace: "default".into(), color: false, vars: inputs, plan_time: self.now,
         };
+        // Components run from a read-only copy, on whatever machine happens to
+        // carry the stack out, so commands on that machine are not offered.
+        if config.modules.iter().any(|m| m.resources.values().any(|r| r.provisioners.iter().any(|p| &*p.ty == "local-exec"))) {
+            self.report(Diag::error("Failed to load plugin schemas", "Error while loading schemas for plugin components: Failed to obtain provisioner schema: Could not load the schema for provisioner \"local-exec\": failed to instantiate provisioner \"local-exec\" to obtain schema: local-exec provisioners are not supported in stack components; use provider functionality or remote provisioners instead.."));
+            return Err(());
+        }
         let mut core = Core::new(config, opts, self.factories.plugins.clone(), state).map_err(|d| {
             self.report_all(d);
         })?;
@@ -1138,6 +1147,62 @@ impl<'a> Ev<'a> {
         }
     }
 
+    /// The `validation` rules of a root input variable.
+    fn validate_input(&self, v: &'a config::Variable) -> bool {
+        let cx = Cx { at: At { node: self.root, path: Vec::new(), inst: Vec::new() }, each: false, no_providers: false, rep: None };
+        let mut good = true;
+        for rule in &v.validations {
+            let (holds, d) = self.evaluate(&cx, &rule.condition);
+            let bad = self.report_all(d);
+            let Some(holds) = holds.filter(|h| !bad && h.is_known()) else { continue };
+            let wrong = |why: String| self.report(Diag::error("Invalid variable validation result", why).at(rule.condition.r));
+            if holds.is_null() {
+                wrong("Validation condition expression must return either true or false, not null.".into());
+                continue;
+            }
+            let holds = match holds.unmark_deep().convert(&Type::Bool) {
+                Ok(h) => h.as_bool(),
+                Err(e) => {
+                    wrong(format!("Invalid validation condition result value: {e}."));
+                    continue;
+                }
+            };
+            let (said, d) = self.evaluate(&cx, &rule.message);
+            let mut message = String::new();
+            if !self.report_all(d) {
+                let told = |why: String| self.report(Diag::error("Invalid error message", why).at(rule.message.r));
+                match said.filter(|s| !s.is_null()) {
+                    Some(s) if !s.is_known() => {
+                        told("Unsuitable value for error message: expression refers to values that won't be known until the apply phase.".into());
+                        continue;
+                    }
+                    Some(s) => match s.unmark_deep().convert(&Type::Str) {
+                        Err(e) => told(format!("Unsuitable value for error message: {e}.")),
+                        Ok(text) => {
+                            let hidden = [(SENSITIVE, "sensitive", "an", "a sensitive", "nonsensitive() function if the expression will not reveal the sensitive data"), (EPHEMERAL, "ephemeral", "an", "an ephemeral", "ephemeralasnull() function if the expression will not reveal the ephemeral data")].into_iter().find(|k| s.deep_marks() & k.0 != 0);
+                            match hidden {
+                                Some((_, kind, _, one, hide)) => {
+                                    self.report(Diag::error(format!("Error message refers to {kind} values"), format!("The error expression used to explain this condition refers to {kind} values. Terraform will not display the resulting message.\n\nYou can correct this by removing references to {kind} values, or by carefully using the {hide}.")).at(rule.message.r));
+                                    message = format!("The error message included {one} value, so it will not be displayed.");
+                                }
+                                None => message = text.as_str().unwrap_or_default().trim().to_string(),
+                            }
+                        }
+                    },
+                    None => {}
+                }
+            }
+            if message.is_empty() {
+                message = "Failed to evaluate condition error message.".into();
+            }
+            if holds == Some(false) {
+                good = false;
+                self.report(Diag::error("Invalid value for variable", format!("{message}\n\nThis was checked by the validation rule at {}.", crate::core::place(rule.decl))).at(v.decl));
+            }
+        }
+        good
+    }
+
     fn root_values(&self) {
         let at = At { node: self.root, path: Vec::new(), inst: Vec::new() };
         let (state, mode) = (self.r().state, self.r().mode);
@@ -1145,6 +1210,10 @@ impl<'a> Ev<'a> {
             let mut after = self.root_input(name);
             if v.default.is_none() && !self.r().inputs.contains_key(name) && mode != Mode::Destroy {
                 self.report(Diag::error("No value for required variable", format!("The root input variable {} is not set, and has no default value.", crate::value::go_quote(&format!("var.{name}")))).at(v.decl));
+                continue;
+            }
+            // A value that breaks its rules takes no part in the plan.
+            if !self.validate_input(v) {
                 continue;
             }
             let mut required = false;

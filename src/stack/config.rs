@@ -933,6 +933,10 @@ fn type_spec(spec: &mut TypeSpec, required: Option<&Requirements>, diags: &mut D
                 let _ = expand;
                 Ek::Ref("any".into(), Vec::new())
             }
+            Ek::Ref(name, steps) if &**name == "any" && steps.is_empty() => {
+                diags.push(Diag::error("Invalid type specification", "There is no automatic type inference placeholder \"any\". Write an explicit type constraint instead.").at(e.r));
+                e.k.clone()
+            }
             Ek::Call { name, name_r, args, expand } => Ek::Call { name: name.clone(), name_r: *name_r, args: args.iter().map(|a| strip(a, required, diags)).collect(), expand: *expand },
             Ek::Object(pairs) => Ek::Object(pairs.iter().map(|(k, v)| (k.clone(), strip(v, required, diags))).collect()),
             Ek::Tuple(items) => Ek::Tuple(items.iter().map(|a| strip(a, required, diags)).collect()),
