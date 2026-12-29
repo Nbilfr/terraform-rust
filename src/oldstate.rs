@@ -68,11 +68,8 @@ fn convert(old: &Json, version: i64) -> Result<Json, String> {
         }
     }
     let by = text(old, "terraform_version");
-    // The first format had no lineage; without one a state counts as absent.
-    let lineage = match text(old, "lineage") {
-        l if l.is_empty() => crate::funcs::uuid4()?,
-        l => l.to_string(),
-    };
+    // The first format had no lineage.
+    let lineage = text(old, "lineage");
     Ok(object(vec![
         ("version", Json::int(4)), ("terraform_version", Json::str(if by.is_empty() { "0.0.0" } else { by })), ("serial", Json::int(serial)),
         ("lineage", Json::str(lineage)), ("outputs", Json::Obj(outputs)), ("resources", Json::Arr(resources)),

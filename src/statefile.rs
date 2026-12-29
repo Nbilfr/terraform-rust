@@ -289,7 +289,7 @@ pub fn problems(j: &Json) -> Vec<String> {
     }
     for (name, o) in j.get("outputs").map(Json::as_obj).unwrap_or(&[]) {
         let null = Json::Null;
-        match Type::from_json(o.get("type").unwrap_or(&null)) {
+        match o.get("type").map_or_else(|| Err("EOF".to_string()), Type::from_json) {
             Err(e) => out.push(format!("Invalid output value type in state: The state file has an invalid type specification for output {}: {e}.", go_quote(name))),
             Ok(ty) => if let Err(e) = Value::from_json(o.get("value").unwrap_or(&null), &ty) {
                 out.push(format!("Invalid output value saved in state: The state file has an invalid value for output {}: {e}.", go_quote(name)));
@@ -317,7 +317,7 @@ pub fn is_problem(summary: &str) -> bool {
     matches!(
         summary,
         "Unsupported state file format" | "State format upgrade failed" | "Invalid state file format" | "Invalid Terraform version string" | "Invalid resource mode in state"
-            | "Invalid module instance address" | "Invalid address operator" | "Invalid provider configuration address" | "Invalid resource instance metadata in state"
+            | "Invalid module instance address" | "Invalid address" | "Index value required" | "Invalid address operator" | "Invalid provider configuration address" | "Invalid resource instance metadata in state"
             | "Duplicate resource instance in state" | "Invalid output value type in state" | "Invalid output value saved in state" | "Unsupported path step"
             | "Error unmarshaling path step" | "Invalid checkable address"
     )

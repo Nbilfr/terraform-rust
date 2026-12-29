@@ -295,6 +295,12 @@ impl State {
         self.resources.is_empty() && self.outputs.is_empty()
     }
 
+    /// Whether there is no state at all. A snapshot without a lineage, which
+    /// the first format allowed, is still there if it holds something.
+    pub fn absent(&self) -> bool {
+        self.lineage.is_empty() && self.is_empty()
+    }
+
     pub fn module_exists(&self, p: &ModPath) -> bool {
         self.resources.keys().any(|a| a.module.starts_with(p))
     }
@@ -367,7 +373,7 @@ impl State {
                 let b64 = |k: &str| base64::engine::general_purpose::STANDARD.decode(s(i, k)).unwrap_or_default();
                 let o = Obj {
                     schema_version: i.get("schema_version").and_then(Json::as_i64).unwrap_or(0),
-                    attrs: i.get("attributes").filter(|a| !matches!(a, Json::Null)).cloned(),
+                    attrs: i.get("attributes").filter(|a| !matches!(a, Json::Null)).cloned().or_else(|| i.get("attributes_flat").is_none_or(|f| f.as_obj().is_empty()).then(|| Json::Obj(Vec::new()))),
                     flat: i.get("attributes_flat").filter(|a| !a.as_obj().is_empty()).cloned(),
                     sensitive: i.get("sensitive_attributes").map(Json::as_arr).unwrap_or(&[]).iter().filter_map(parse_path).collect(),
                     private: b64("private"),
@@ -665,7 +671,7 @@ pub fn lock_info_path(p: &Path) -> PathBuf {
 pub fn read_file(p: &Path) -> Result<Option<State>, String> {
     let pending = sibling(p, ".pending");
     let read = |p: &Path| match fs::read_to_string(p) {
-        Ok(t) => Ok(Some(t).filter(|t| !t.trim().is_empty())),
+        Ok(t) => Ok(Some(t).filter(|t| !t.is_empty())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Error reading {}: {e}", p.display())),
     };
@@ -696,7 +702,7 @@ impl Store {
                     Ok(st) => st,
                     Err(e) => match fs::read_to_string(sibling(path, ".pending")).ok().and_then(|t| decode(&t).ok()) {
                         Some(st) => st,
-                        None if t.trim().is_empty() => State::default(),
+                        None if t.is_empty() => State::default(),
                         None => return Err(e),
                     },
                 }

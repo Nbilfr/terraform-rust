@@ -167,6 +167,34 @@ fn decoded(core: &Core, a: &Addr, provider: &str, o: &Obj) -> Result<(Value, i64
     Ok((load(core, &p, &s, &a.to_string(), a, o)?, s.version))
 }
 
+/// Why the stored objects cannot be shown as they are. They are read the way
+/// they were written: showing a state never upgrades it.
+pub fn unshowable(core: &Core) -> Option<String> {
+    let st = lock(&core.state).clone();
+    for (a, i) in &st.resources {
+        let Some(p) = ProvRef::from_state(&core.cfg, &i.provider).and_then(|r| core.provider(&r).ok()) else { continue };
+        for o in i.current.iter().chain(i.deposed.values()) {
+            let Some(s) = p.schema(&(a.res.data, a.res.ty.clone())) else {
+                let source = i.provider.split('"').nth(1).unwrap_or(&i.provider);
+                return Some(format!("no schema found for {a} (in provider {source})"));
+            };
+            if s.version != o.schema_version {
+                return Some(format!("schema version {} for {a} in state does not match version {} from the provider", o.schema_version, s.version));
+            }
+            match &o.attrs {
+                None if s.ty().has_dyn() => return Some("cannot decode dynamic from flatmap".into()),
+                Some(j) => {
+                    if let Err(e) = Value::from_json(j, &s.ty()) {
+                        return Some(e);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
 /// Each object of a state as machine-readable output describes it.
 fn objects(core: &Core, st: &State) -> Result<Vec<(Addr, Json)>, ()> {
     let mut items = Vec::new();
@@ -212,10 +240,13 @@ fn state_values(core: &Core, st: &State) -> Result<Json, ()> {
 }
 
 fn state_doc(core: &Core, st: &State) -> Result<Json, ()> {
-    let mut o = vec![("format_version", Json::str("1.0")), ("terraform_version", Json::str(if st.version.is_empty() { crate::config::VERSION } else { &st.version }))];
-    if !st.is_empty() {
-        o.push(("values", state_values(core, st)?));
+    let mut o = vec![("format_version", Json::str("1.0"))];
+    // Nothing more is said about a state that holds nothing.
+    if st.is_empty() {
+        return Ok(obj(o));
     }
+    o.push(("terraform_version", Json::str(if st.version.is_empty() { crate::config::VERSION } else { &st.version })));
+    o.push(("values", state_values(core, st)?));
     if let Some(c) = st.checks.as_ref().filter(|c| !c.as_arr().is_empty()) {
         o.push(("checks", crate::analysis::show_checks(c)));
     }

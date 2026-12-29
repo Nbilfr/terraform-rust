@@ -443,16 +443,20 @@ fn show(s: &Session, a: &Args) -> Result<i32, Diags> {
         Some(s) => s,
         None => open(s, a, None)?.state(),
     };
-    if json && st.lineage.is_empty() {
+    if json && st.absent() {
         println!("{{\"format_version\":\"1.0\"}}");
         return Ok(0);
     }
-    if !json && st.lineage.is_empty() {
+    if !json && st.absent() {
         println!("No state.");
         return Ok(0);
     }
     let core = reading_core(s, a, cfg, st)?;
     core.enter(Phase::Validate);
+    if let Some(why) = crate::jsonout::unshowable(&core) {
+        eprintln!("Failed to marshal state to json: {why}");
+        return Ok(1);
+    }
     if json {
         println!("{}", crate::jsonout::state(&core).map_err(|()| drain(&core))?.compact());
     } else {
@@ -579,7 +583,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
     }
     let sub = a.pos.remove(0);
     let missing = || Diag::error("No state file was found!\n\nState management commands require a state file. Run this command\nin a directory where Terraform has been run or use the -state flag\nto point the command to a specific state location.", "");
-    let present = |st: State| -> Result<State, Diags> { if st.lineage.is_empty() { Err(missing().into()) } else { Ok(st) } };
+    let present = |st: State| -> Result<State, Diags> { if st.absent() { Err(missing().into()) } else { Ok(st) } };
     match &*sub {
         "list" => {
             let st = present(open(s, &a, None).map_err(refreshing)?.state())?;
@@ -599,7 +603,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
             // Problems are reported in the same shape as the answer.
             let answer = || -> Result<(), Diags> {
                 let st = open(s, &a, None).map_err(refreshing)?.state();
-                if st.lineage.is_empty() {
+                if st.absent() {
                     return Err(Diag::error("No state file was found", "State management commands require a state file. Run this command\nin a directory where Terraform has been run or use the -state flag\nto point the command to a specific state location.").into());
                 }
                 let hits = lookup(&st, &a.pos)?;
@@ -632,6 +636,9 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
                 let one = State { lineage: st.lineage, resources: [(addr, inst)].into(), ..State::default() };
                 let core = reading_core(s, &a, any_config(s)?, one)?;
                 core.enter(Phase::Validate);
+                if let Some(why) = crate::jsonout::unshowable(&core) {
+                    return Err(Diag::error(format!("Failed to marshal state to json: {why}"), "").into());
+                }
                 if json {
                     let r = crate::jsonout::resource(&core).map_err(|()| drain(&core))?;
                     println!("{}", shown(r, &[]).pretty(2));
@@ -653,7 +660,7 @@ fn state_cmd(s: &Session, a: &Args) -> Result<i32, Diags> {
             let acc = open(s, &a, None).map_err(refreshing)?;
             let st = acc.state();
             // Anything but a file shows what it has even before the first write.
-            if !st.lineage.is_empty() || !acc.local() {
+            if !st.absent() || !acc.local() {
                 println!("{}", st.text());
             }
             Ok(0)

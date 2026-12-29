@@ -945,7 +945,12 @@ fn unusable(e: &str) -> Option<Diags> {
     };
     list.into_iter().map(|p| {
         let (s, d) = p.split_once(": ").filter(|(s, _)| crate::statefile::is_problem(s))?;
-        Some(Diag::error(s, d))
+        let mut diag = Diag::error(s, d);
+        // Addresses are read as source text, of which there is none to show.
+        if matches!(s, "Invalid module instance address" | "Invalid address" | "Index value required") {
+            diag.range = Some(crate::hcl::Range { file: crate::hcl::add_source("", ""), start: 0, end: 0 });
+        }
+        Some(diag)
     }).collect()
 }
 
